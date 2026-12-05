@@ -183,9 +183,10 @@ To deliver content completely and reliably when standard generic scrapers fail:
    - **Single-Pass `yt-dlp` Execution & Paced Album Delivery**: Uses `process_ie_result(info, download=True)` to eliminate duplicate extraction passes, retries transient CDN dropouts, and delivers multi-batch albums (`sendMediaGroup`) with 0.5s inter-batch flood pacing.
    - **Single Photo & Text Posts**: Supports dedicated single-photo and meaningful text-only post extraction.
 
-3. **Facebook Mobile Share Token Resolution & Ad Video Elimination**:
-   - **Mobile Redirect Resolution**: Links with `/share/r/`, `/share/p/`, or `/share/v/` are resolved using HTTP `HEAD`/`GET` requests.
-   - **Canonical Destination Routing**: The destination URL is re-evaluated (`/posts/`, `/photos/`, `/p/` vs `/reel/`, `/videos/`). This ensures photo posts that were assigned `/share/r/` tokens are never routed into video downloaders.
+3. **Facebook Mobile Share Token Resolution, Universal Cookie Cascade & Anti-Silent-Degradation**:
+   - **Mobile Redirect Resolution & Canonical Routing**: Links with `/share/r/`, `/share/p/`, or `/share/v/` are resolved using HTTP `HEAD`/`GET` requests while preserving original `/share/v/` + `/share/r/` video intent across `/permalink/` redirects, `pin.it` URLs canonicalize `/pin/<id>/feedback/` paths once, and `/posts/` / `/permalink/` video posts fall through cleanly to HD `progressive_urls` or `yt-dlp`.
+   - **Universal Platform Cookie Cascade (`_cookie_mode_cascade`)**: YouTube & Facebook execute cookie-less first (avoiding logged-in Comet / bot-check format failures on public media) with `cookies.txt` fallback for private/gated links, while other platforms try `cookies.txt` first with cookie-less fallback.
+   - **Anti-Silent-Degradation Contract**: Social extractors (`extract_facebook_media`, `extract_instagram_media`, `extract_twitter_media`, `extract_threads_media`, `extract_reddit_media`) never silently drop failed video/media posts down to thumbnail photos or `"text_only"` — failures return `None` to trigger `yt-dlp` fallback or surface an explicit error.
    - **Ad & Sponsored Element Exclusion**: Search scopes are tightly bounded to post-specific element containers, eliminating unrelated sponsor videos or banner artifacts.
 
 4. **Intelligent Caption & Long Text Delivery (`split_telegram_text`)**:

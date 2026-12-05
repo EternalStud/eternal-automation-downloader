@@ -420,9 +420,12 @@ def extract_threads_media(url, dest_dir=None):
         scripts = re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', text)
         for s in scripts:
             # Carousel / image_versions2 / video_versions blocks
-            for m in re.finditer(r'"video_versions"\s*:\s*(\[[^\]]+\])', s):
+            for m in re.finditer(r'"video_versions"\s*:\s*\[', s):
+                arr_body = _extract_balanced_json_array(s, m.end())
+                if not arr_body:
+                    continue
                 try:
-                    v_arr = json.loads(m.group(1))
+                    v_arr = json.loads("[" + arr_body + "]")
                     candidates = [
                         v for v in v_arr
                         if isinstance(v, dict) and v.get("url")
@@ -440,9 +443,12 @@ def extract_threads_media(url, dest_dir=None):
                 except Exception:
                     pass
 
-            for m in re.finditer(r'"image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*(\[[^\]]+\])', s):
+            for m in re.finditer(r'"image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*\[', s):
+                arr_body = _extract_balanced_json_array(s, m.end())
+                if not arr_body:
+                    continue
                 try:
-                    c_arr = json.loads(m.group(1))
+                    c_arr = json.loads("[" + arr_body + "]")
                     valid_c = [
                         c for c in c_arr
                         if isinstance(c, dict) and c.get("url")
@@ -509,13 +515,17 @@ def extract_threads_media(url, dest_dir=None):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_v{idx}.mp4")
                 if _download_binary(v_url, out_file, min_size=5000, headers=dl_headers):
                     results.append((out_file, short_cap, False))
-        # Only deliver static images if no video was extracted (or for mixed carousels without matching cover thumbs)
+            if not any(r[0] != "text_only" for r in results):
+                return None
+        # Only deliver static images if no video was extracted
         if not any(r[0] != "text_only" for r in results):
             for idx, img_url in enumerate(image_urls[:20]):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_{idx}.jpg")
                 if _download_binary(img_url, out_file, min_size=1000, headers=dl_headers):
                     results.append((out_file, short_cap, False))
 
+        if post.get("is_video") and not any(r[0] != "text_only" for r in results):
+            return None
         return results if results else None
     except Exception as e:
         print(f"⚠️ Threads media extraction failed: {e}")
@@ -735,18 +745,21 @@ def extract_instagram_media(url, dest_dir=None):
     caption = None
 
     # Stage 1: Use yt-dlp info extractor to inspect all carousel items (photos & videos)
-    try:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-        }
-        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-            ydl_opts["cookiefile"] = COOKIES_FILE
+    has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+    for use_ig_cookies in ([True, False] if has_cookies else [False]):
+        try:
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+            }
+            if use_ig_cookies:
+                ydl_opts["cookiefile"] = COOKIES_FILE
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ie = ydl.get_info_extractor("Instagram")
-            res = ie.extract(url)
-            if res:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ie = ydl.get_info_extractor("Instagram")
+                res = ie.extract(url)
+                if not res:
+                    continue
                 entries = res.get("entries") if res.get("_type") == "playlist" else [res]
                 caption = res.get("description") or res.get("title") or ""
                 if not caption:
@@ -793,11 +806,11 @@ def extract_instagram_media(url, dest_dir=None):
                             muxed_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
                             video_url = muxed_formats[0].get("url")
                         else:
-                            # If only separate video+audio streams exist, try yt-dlp merge for this entry
+                            # If only separate video+audio streams exist, try yt-dlp merge for single entry
                             entry_url = entry.get("webpage_url") or entry.get("original_url")
                             if len(entries) == 1 and entry_url:
                                 try:
-                                    merge_opts = build_ydl_opts("bv*+ba/b", target_dir)
+                                    merge_opts = build_ydl_opts("bv*+ba/b", target_dir, use_cookies=use_ig_cookies)
                                     merge_opts["noplaylist"] = True
                                     with yt_dlp.YoutubeDL(merge_opts) as mydl:
                                         minfo = mydl.extract_info(entry_url, download=True)
@@ -812,6 +825,36 @@ def extract_instagram_media(url, dest_dir=None):
                                 f for f in formats
                                 if f.get("vcodec") not in (None, "none") and f.get("url")
                             ]
+                            audio_formats = [
+                                f for f in formats
+                                if f.get("acodec") not in (None, "none")
+                                and f.get("vcodec") in (None, "none")
+                                and f.get("url")
+                            ]
+                            if video_formats and audio_formats and shutil.which("ffmpeg"):
+                                video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+                                audio_formats.sort(key=lambda f: (f.get("abr") or f.get("tbr") or 0), reverse=True)
+                                v_tmp = os.path.join(target_dir, f"ig_{int(time.time()*1000)}_{i}_v.mp4")
+                                a_tmp = os.path.join(target_dir, f"ig_{int(time.time()*1000)}_{i}_a.m4a")
+                                out_muxed = os.path.join(target_dir, f"ig_{int(time.time()*1000)}_{i}.mp4")
+                                try:
+                                    if _download_binary(video_formats[0]["url"], v_tmp, min_size=5000) and _download_binary(audio_formats[0]["url"], a_tmp, min_size=1000):
+                                        import subprocess
+                                        mux_res = subprocess.run(
+                                            ["ffmpeg", "-y", "-i", v_tmp, "-i", a_tmp, "-c", "copy", "-movflags", "+faststart", out_muxed],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+                                        )
+                                        if mux_res.returncode == 0 and os.path.exists(out_muxed) and os.path.getsize(out_muxed) > 5000:
+                                            downloaded_media.append((out_muxed, short_title, False))
+                                            continue
+                                finally:
+                                    for tmp_f in (v_tmp, a_tmp):
+                                        try:
+                                            if os.path.exists(tmp_f):
+                                                os.remove(tmp_f)
+                                        except Exception:
+                                            pass
+
                             if video_formats:
                                 video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
                                 video_url = video_formats[0].get("url")
@@ -825,7 +868,11 @@ def extract_instagram_media(url, dest_dir=None):
                                 downloaded_media.append((out_path, short_title, False))
                                 continue
 
-                    # If not video or video download failed, process as photo
+                        # Single-entry video post must not degrade silently to thumbnail photo
+                        if len(entries) == 1:
+                            return None
+
+                    # If not video or carousel video download failed, process as photo
                     thumbs = entry.get("thumbnails", [])
                     valid_thumbs = [
                         t for t in thumbs
@@ -852,8 +899,8 @@ def extract_instagram_media(url, dest_dir=None):
                             files.append(("text_only", html.escape(chunk, quote=False), False))
                     files.extend(downloaded_media)
                     return files
-    except Exception as e:
-        print(f"⚠️ Instagram info extractor error: {e}")
+        except Exception as e:
+            print(f"⚠️ Instagram info extractor error (cookies={use_ig_cookies}): {e}")
 
     # Stage 2: Fallback to direct web scraper
     downloaded_media = []
@@ -1040,6 +1087,50 @@ def _extract_balanced_json_array(text, open_bracket_idx):
     return None
 
 
+def _extract_fb_progressive_video_url(text_chunk):
+    """Extracts the highest-quality MP4 URL from Facebook progressive_urls or legacy fields."""
+    if not text_chunk:
+        return None
+    for pm in re.finditer(r'"progressive_urls"\s*:\s*\[', text_chunk):
+        arr_body = _extract_balanced_json_array(text_chunk, pm.end())
+        if not arr_body:
+            continue
+        try:
+            pdata = json.loads("[" + arr_body + "]")
+            hd = [
+                x["progressive_url"]
+                for x in pdata
+                if isinstance(x, dict) and (x.get("metadata") or {}).get("quality") == "HD" and x.get("progressive_url")
+            ]
+            if hd:
+                cand = html.unescape(hd[0]).replace("\\/", "/")
+                if cand.startswith("http"):
+                    return cand
+            sd = [
+                x["progressive_url"]
+                for x in pdata
+                if isinstance(x, dict) and x.get("progressive_url")
+            ]
+            if sd:
+                cand = html.unescape(sd[0]).replace("\\/", "/")
+                if cand.startswith("http"):
+                    return cand
+        except Exception:
+            pass
+    for pat in (
+        r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
+        r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
+        r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
+        r'"playable_url"\s*:\s*"([^"]+)"',
+    ):
+        vm = re.search(pat, text_chunk)
+        if vm:
+            cand = html.unescape(vm.group(1)).replace("\\/", "/")
+            if cand.startswith("http"):
+                return cand
+    return None
+
+
 def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=None):
     """
     Extracts Facebook post attachments directly from Comet GraphQL / HTML chunks.
@@ -1047,7 +1138,7 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
     and canonical og:image/og:video for single media posts.
     """
     if not page_text:
-        return {"items": [], "mediaset_token": None, "expected_count": 0}
+        return {"items": [], "mediaset_token": None, "expected_count": 0, "has_video_signal": False}
 
     decoded = decode_facebook_json_text(page_text)
     results = []
@@ -1102,8 +1193,6 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
             media_id_match = re.search(r'"id"\s*:\s*"(\d+)"', part)
             media_id = media_id_match.group(1) if media_id_match else None
 
-
-
             if kind == "Photo" or '"__isMedia":"Photo"' in part or '"__isMedia": "Photo"' in part:
                 viewer = re.search(
                     r'"viewer_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"',
@@ -1126,31 +1215,7 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
                 results.append({"kind": "photo", "url": normalized, "id": media_id})
 
             elif kind == "Video" or '"__isMedia":"Video"' in part or '"__isMedia": "Video"' in part:
-                video_url = None
-                for pm in re.finditer(r'"progressive_urls"\s*:\s*(\[[^\]]+\])', part):
-                    try:
-                        pdata = json.loads(pm.group(1))
-                        hd = [x['progressive_url'] for x in pdata if x.get('metadata', {}).get('quality') == 'HD' and x.get('progressive_url')]
-                        if hd:
-                            video_url = hd[0]
-                            break
-                        sd = [x['progressive_url'] for x in pdata if x.get('progressive_url')]
-                        if sd:
-                            video_url = sd[0]
-                            break
-                    except Exception:
-                        pass
-                if not video_url:
-                    for pat in (
-                        r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
-                        r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
-                        r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
-                        r'"playable_url"\s*:\s*"([^"]+)"',
-                    ):
-                        vm = re.search(pat, part)
-                        if vm:
-                            video_url = html.unescape(vm.group(1)).replace("\\/", "/")
-                            break
+                video_url = _extract_fb_progressive_video_url(part)
                 if not video_url or not video_url.startswith("http"):
                     continue
                 key = video_url.split("?", 1)[0]
@@ -1162,57 +1227,51 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
         if results:
             break
 
+    has_video_tag = bool(re.search(r'<meta[^>]+(?:property|name)=["\']og:video["\']', page_text, re.IGNORECASE))
+    has_video_signal = bool(
+        has_video_tag
+        or any(
+            tok in search_scope
+            for tok in (
+                '"progressive_urls"', '"browser_native_hd_url"', '"browser_native_sd_url"',
+                '"playable_url_quality_hd"', '"videoDeliveryResponseFragment"', '"dash_manifest"',
+            )
+        )
+        or re.search(r'"attachments"\s*:\s*\[\s*\{\s*"media"\s*:\s*\{[^{}]*?"__typename"\s*:\s*"Video"', search_scope)
+    )
+
     # If no carousel items were found:
     if not results:
-        # 1. Target post single photo from Comet attachments in search_scope
-        for sp_m in re.finditer(r'"attachments"\s*:\s*\[\s*\{\s*"media"\s*:\s*\{[^{}]*?"__typename"\s*:\s*"Photo"[^{}]*?"id"\s*:\s*"(\d+)"', search_scope):
-            photo_id = sp_m.group(1)
-            p_chunk = search_scope[sp_m.start(): sp_m.start() + 15000]
-            uri_m = re.search(r'"photo_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk) or \
-                    re.search(r'"viewer_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk) or \
-                    re.search(r'"image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk)
-            if uri_m:
-                norm = normalize_facebook_image_url(uri_m.group(1))
-                if norm and not any(bad in norm.lower() for bad in ["fb_icon", "logo", "silhouette"]):
-                    results.append({"kind": "photo", "url": norm, "id": photo_id})
-                    break
-
-        og_img_m = re.search(r'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', page_text, re.IGNORECASE) or \
-                   re.search(r'<meta\s+content=["\']([^"\']+)["\']\s+property=["\']og:image["\']', page_text, re.IGNORECASE)
-        has_video_tag = bool(re.search(r'<meta[^>]+(?:property|name)=["\']og:video["\']', page_text, re.IGNORECASE))
-
-        # 2. If it's explicitly a reel or has video tag, look for standalone video stream strictly in search_scope
-        if not results and (is_reel or has_video_tag):
-            standalone_video = None
-            for pm in re.finditer(r'"progressive_urls"\s*:\s*(\[[^\]]+\])', search_scope):
-                try:
-                    pdata = json.loads(pm.group(1))
-                    hd = [x['progressive_url'] for x in pdata if x.get('metadata', {}).get('quality') == 'HD' and x.get('progressive_url')]
-                    if hd:
-                        standalone_video = hd[0]
-                        break
-                    sd = [x['progressive_url'] for x in pdata if x.get('progressive_url')]
-                    if sd:
-                        standalone_video = sd[0]
-                        break
-                except Exception:
-                    pass
-            if not standalone_video:
-                for pat in (
-                    r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
-                    r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
-                    r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
-                    r'"playable_url"\s*:\s*"([^"]+)"',
-                ):
-                    vm = re.search(pat, search_scope)
-                    if vm:
-                        standalone_video = html.unescape(vm.group(1)).replace("\\/", "/")
-                        break
+        if is_reel:
+            standalone_video = _extract_fb_progressive_video_url(search_scope)
             if standalone_video:
                 results.append({"kind": "video", "url": standalone_video, "id": None})
 
-        # 3. If no media was extracted, check for single photo via canonical og:image
-        if not results and og_img_m:
+        # 1. Target post single photo from Comet attachments in search_scope (skip when reel/video already matched)
+        if not results:
+            for sp_m in re.finditer(r'"attachments"\s*:\s*\[\s*\{\s*"media"\s*:\s*\{[^{}]*?"__typename"\s*:\s*"Photo"[^{}]*?"id"\s*:\s*"(\d+)"', search_scope):
+                photo_id = sp_m.group(1)
+                p_chunk = search_scope[sp_m.start(): sp_m.start() + 15000]
+                uri_m = re.search(r'"photo_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk) or \
+                        re.search(r'"viewer_image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk) or \
+                        re.search(r'"image"\s*:\s*\{[^{}]*?"uri"\s*:\s*"([^"]+)"', p_chunk)
+                if uri_m:
+                    norm = normalize_facebook_image_url(uri_m.group(1))
+                    if norm and not any(bad in norm.lower() for bad in ["fb_icon", "logo", "silhouette"]):
+                        results.append({"kind": "photo", "url": norm, "id": photo_id})
+                        break
+
+        # 2. If it's a reel or has video metadata/delivery signals, extract standalone video stream
+        if not results and (is_reel or has_video_signal):
+            standalone_video = _extract_fb_progressive_video_url(search_scope)
+            if standalone_video:
+                results.append({"kind": "video", "url": standalone_video, "id": None})
+
+        og_img_m = re.search(r'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', page_text, re.IGNORECASE) or \
+                   re.search(r'<meta\s+content=["\']([^"\']+)["\']\s+property=["\']og:image["\']', page_text, re.IGNORECASE)
+
+        # 3. Only fall back to og:image if no media was extracted and page is NOT a video/reel
+        if not results and not is_reel and not has_video_signal and og_img_m:
             norm = normalize_facebook_image_url(og_img_m.group(1))
             if norm and not any(bad in norm.lower() for bad in ["fb_icon", "logo", "silhouette"]):
                 results.append({"kind": "photo", "url": norm, "id": None})
@@ -1221,6 +1280,7 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
         "items": results,
         "mediaset_token": mediaset_token,
         "expected_count": expected_count,
+        "has_video_signal": has_video_signal,
     }
 
 def _is_in_fb_id_cluster(pid, known_ids, token_num=None, exclude_ids=None):
@@ -1611,6 +1671,27 @@ def fetch_facebook_ssr_metadata(url):
         pass
     return None
 
+
+def _fetch_facebook_html_nocookie(url):
+    """Fetches Facebook HTML without session cookies (exposes browser_native_hd_url / progressive_urls on public videos)."""
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-Dest": "document",
+        }
+        r = requests.get(url, headers=headers, allow_redirects=True, timeout=15)
+        if r.url and not is_safe_url(r.url):
+            return None
+        if r.status_code == 200 and len(r.text) >= 2000:
+            return r.text
+    except Exception:
+        pass
+    return None
+
 def _resolve_share_redirect(url):
     """Resolves /share/, fb.watch, or shortlinks via HEAD with streamed GET fallback."""
     session = get_auth_session()
@@ -1630,13 +1711,18 @@ def _resolve_share_redirect(url):
     return url
 
 
-def extract_facebook_media(url, dest_dir=None):
+def extract_facebook_media(url, dest_dir=None, is_video_hint=False, allow_text_only=True):
     """Direct HD image/video/text scraper for Facebook posts, albums, and mixed carousels."""
     target_dir = dest_dir or DOWNLOADS_DIR
     try:
+        orig_lower = (url or "").lower()
+        orig_is_video = bool(
+            is_video_hint or "/share/v/" in orig_lower or "/share/r/" in orig_lower or "fb.watch" in orig_lower
+        )
+
         # Resolve target post ID from URL or redirects
         target_post_id = None
-        pid_m = re.search(r'/(?:posts|videos|photos|reel)/(\d+)', url) or \
+        pid_m = re.search(r'/(?:posts|videos|photos|reel|reels|permalink)/(\d+)', url) or \
                 re.search(r'(?:story_fbid|fbid)=(\d+)', url)
         if pid_m:
             target_post_id = pid_m.group(1)
@@ -1645,14 +1731,15 @@ def extract_facebook_media(url, dest_dir=None):
             resolved = _resolve_share_redirect(url)
             if resolved != url:
                 url = resolved
-                pid_m = re.search(r'/(?:posts|videos|photos|reel)/(\d+)', url) or \
+                pid_m = re.search(r'/(?:posts|videos|photos|reel|reels|permalink)/(\d+)', url) or \
                         re.search(r'(?:story_fbid|fbid)=(\d+)', url)
                 if pid_m:
                     target_post_id = pid_m.group(1)
 
         u_lower = url.lower()
-        is_reel = ("/reel/" in u_lower or "/reels/" in u_lower or "/videos/" in u_lower or "/watch" in u_lower) and not (
-            "/posts/" in u_lower or "/photos/" in u_lower or "/p/" in u_lower
+        is_reel = orig_is_video or (
+            ("/reel/" in u_lower or "/reels/" in u_lower or "/videos/" in u_lower or "/watch" in u_lower)
+            and not ("/posts/" in u_lower or "/photos/" in u_lower or "/p/" in u_lower)
         )
 
         # 1. Fetch unauthenticated crawler SSR metadata (clean post caption & canonical single image, 0 ads/feed noise)
@@ -1662,7 +1749,7 @@ def extract_facebook_media(url, dest_dir=None):
         if not target_post_id and ssr_text:
             og_url_m = re.search(r'<meta\s+property=["\']og:url["\']\s+content=["\']([^"\']+)["\']', ssr_text, re.IGNORECASE)
             if og_url_m:
-                pid_m = re.search(r'/(?:posts|videos|photos|reel)/(\d+)', og_url_m.group(1)) or \
+                pid_m = re.search(r'/(?:posts|videos|photos|reel|reels|permalink)/(\d+)', og_url_m.group(1)) or \
                         re.search(r'(?:story_fbid|fbid)=(\d+)', og_url_m.group(1))
                 if pid_m:
                     target_post_id = pid_m.group(1)
@@ -1679,16 +1766,27 @@ def extract_facebook_media(url, dest_dir=None):
         attachment_data["_raw_html"] = text
         items = expand_facebook_album_attachments(attachment_data, referer_url=url, target_post_id=target_post_id)
 
-        # 3. If items is empty, fallback to SSR canonical og:image/og:video
+        # If auth HTML didn't yield video items on a video post, retry cookie-less HTML for progressive_urls / browser_native_hd_url
+        if not items and (is_reel or attachment_data.get("has_video_signal")):
+            nocookie_html = _fetch_facebook_html_nocookie(url)
+            if nocookie_html:
+                nc_att = extract_facebook_attachment_media(nocookie_html, is_reel=True, target_post_id=target_post_id)
+                if nc_att.get("items"):
+                    items = nc_att["items"]
+                    if nc_att.get("has_video_signal"):
+                        attachment_data["has_video_signal"] = True
+
+        # 3. If items is empty, fallback to SSR canonical attachments
         if not items and ssr_text:
             ssr_att = extract_facebook_attachment_media(ssr_text, is_reel=is_reel, target_post_id=target_post_id)
             if ssr_att.get("items"):
                 items = ssr_att["items"]
 
+        page_has_video = bool(is_reel or attachment_data.get("has_video_signal"))
         download_plan = []
         if items:
             download_plan = [(it["kind"], it["url"]) for it in items if it.get("url")]
-        elif ssr_text:
+        elif ssr_text and not page_has_video:
             og_img = re.search(r'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', ssr_text, re.IGNORECASE) or \
                      re.search(r'<meta\s+content=["\']([^"\']+)["\']\s+property=["\']og:image["\']', ssr_text, re.IGNORECASE)
             if og_img:
@@ -1697,7 +1795,9 @@ def extract_facebook_media(url, dest_dir=None):
                     download_plan.append(("photo", norm))
 
         if not download_plan:
-            # Preserve meaningful text-only Facebook posts instead of failing
+            # Never degrade a video/reel post or disallowed post into text-only
+            if page_has_video or not allow_text_only:
+                return None
             if caption and len(caption.strip()) >= 15 and caption.strip().lower() not in ("facebook", "log into facebook", "log in", "error", "watch"):
                 return [("text_only", html.escape(chunk, quote=False), False) for chunk in split_telegram_text(caption)]
             return None
@@ -1758,8 +1858,11 @@ def extract_facebook_media(url, dest_dir=None):
             for res in sorted([r for r in dl_results if r], key=lambda x: x[0]):
                 files.append(res[1])
 
-        # Succeed if at least one real media file was saved, OR meaningful post text was extracted
-        if any(f[0] != "text_only" for f in files) or (caption and len(caption.strip()) >= 15):
+        # Succeed if at least one real media file was saved, OR meaningful post text was extracted on non-video posts
+        has_real_media = any(f[0] != "text_only" for f in files)
+        if has_real_media:
+            return files
+        if not download_plan and not page_has_video and allow_text_only and (caption and len(caption.strip()) >= 15):
             return files
     except Exception as e:
         print(f"⚠️ Facebook photo scraper error: {e}")
@@ -2238,6 +2341,8 @@ def extract_twitter_media(url, dest_dir=None):
             results.append((out_path, short_cap, False))
 
     if results:
+        if (photos or videos) and not any(r[0] != "text_only" for r in results):
+            return None
         return results
     return None
 
@@ -2265,21 +2370,32 @@ def _is_youtube_url(url: str) -> bool:
     return "youtube.com" in u or "youtu.be" in u
 
 
-def _youtube_cookie_mode_cascade(url: str):
+def _cookie_mode_cascade(url: str):
     """
-    Returns ordered (use_cookies, extractor_args) attempts.
-    For YouTube: cookie-less default -> cookie-less multi-client (android_vr/ios/web) -> cookies.txt fallback.
-    For other platforms: cookies.txt enabled by default.
+    Returns ordered (use_cookies, extractor_args) attempts tailored per platform:
+    - YouTube: cookie-less default -> cookie-less multi-client -> cookies.txt fallback.
+    - Facebook: cookie-less first (avoids logged-in Comet video format breakage) -> cookies.txt fallback.
+    - Other platforms (Instagram, Pinterest, TikTok, etc.): cookies.txt first -> cookie-less fallback.
     """
+    u = (url or "").lower()
+    has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
     if _is_youtube_url(url):
         attempts = [
             (False, None),
             (False, {"youtube": {"player_client": ["android_vr", "ios", "web"]}}),
         ]
-        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+        if has_cookies:
             attempts.append((True, None))
         return attempts
-    return [(True, None)]
+    if "facebook.com" in u or "fb.watch" in u:
+        attempts = [(False, None)]
+        if has_cookies:
+            attempts.append((True, None))
+        return attempts
+    return [(True, None), (False, None)] if has_cookies else [(False, None)]
+
+
+_youtube_cookie_mode_cascade = _cookie_mode_cascade
 
 
 def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_id=None, use_cookies=True, extractor_args=None, audio_extract_mp3=False):
@@ -2640,6 +2756,8 @@ def extract_youtube_community_post(url, dest_dir=None):
                         f.write(r.content)
                     results.append((out_path, short_title, False))
 
+        if post.get("is_video") and not any(r[0] != "text_only" for r in results):
+            return None
         return results if results else None
     except Exception as e:
         print(f"⚠️ YouTube community post extractor error: {e}")
@@ -2652,7 +2770,7 @@ def extract_reddit_media(url, dest_dir=None):
     try:
         session = get_auth_session()
         headers = {"User-Agent": "EternalAutomationBot/2.0 (Media Downloader)"}
-        if "redd.it" in url.lower() and "/comments/" not in url.lower():
+        if ("redd.it" in url.lower() or "/s/" in url.lower()) and "/comments/" not in url.lower():
             url = _resolve_share_redirect(url)
 
         clean_url = url.split("?")[0].rstrip("/")
@@ -2696,7 +2814,7 @@ def extract_reddit_media(url, dest_dir=None):
             ordered_ids = [it.get("media_id") for it in gallery_items if it.get("media_id")]
             if not ordered_ids:
                 ordered_ids = list(post["media_metadata"].keys())
-            for idx, mid in enumerate(ordered_ids[:10]):
+            for idx, mid in enumerate(ordered_ids[:20]):
                 meta = post["media_metadata"].get(mid) or {}
                 src = (meta.get("s") or {})
                 img_u = html.unescape(src.get("u") or src.get("gif") or "")
@@ -2723,6 +2841,8 @@ def extract_reddit_media(url, dest_dir=None):
                 results.append((out_path, short_cap, False))
                 return results
 
+        if post.get("is_video") and not any(r[0] != "text_only" for r in results):
+            return None
         return results if results else None
     except Exception as e:
         print(f"⚠️ Reddit extractor error: {e}")
@@ -2806,17 +2926,31 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
         ]
 
     last_error = None
-    u_lower = url.lower()
+    orig_lower = url.lower()
+    orig_is_fb_video = ("facebook.com" in orig_lower or "fb.watch" in orig_lower) and any(
+        tok in orig_lower for tok in ("/share/v/", "/share/r/", "fb.watch", "/reel/", "/reels/", "/videos/", "/watch", "/video.php")
+    )
+    u_lower = orig_lower
     is_facebook = "facebook.com" in u_lower or "fb.watch" in u_lower
     is_instagram = "instagram.com" in u_lower
     is_twitter = "twitter.com" in u_lower or "x.com" in u_lower or "t.co/" in u_lower
 
-    # Always resolve redirects for Facebook/Instagram share links and t.co shortlinks before routing
-    if (is_facebook and ("/share/" in u_lower or "fb.watch" in u_lower)) or (is_instagram and "/share/" in u_lower) or "t.co/" in u_lower:
+    # Resolve share/shortlinks once before routing & extractor dispatch
+    if (
+        (is_facebook and ("/share/" in u_lower or "fb.watch" in u_lower))
+        or (is_instagram and "/share/" in u_lower)
+        or "t.co/" in u_lower
+        or "pin.it" in u_lower
+        or ("reddit.com" in u_lower and "/s/" in u_lower)
+    ):
         resolved = _resolve_share_redirect(url)
         if resolved and resolved != url:
             url = resolved
             u_lower = url.lower()
+
+    if "pinterest." in u_lower:
+        url = re.sub(r'(https?://[^/]*pinterest\.[^/]+/pin/\d+)/.*$', r'\1/', url, flags=re.IGNORECASE)
+        u_lower = url.lower()
 
     is_instagram = "instagram.com" in u_lower
     is_pinterest = "pinterest." in u_lower or "pin.it" in u_lower or "pinimg.com" in u_lower
@@ -2827,9 +2961,11 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
     is_youtube_post = _is_youtube_url(url) and "/post/" in u_lower
     is_youtube_playlist = ("list=" in u_lower or "/playlist" in u_lower or "/sets/" in u_lower) and _is_youtube_url(url)
 
-    is_facebook_reel = is_facebook and ("/reel/" in u_lower or "/reels/" in u_lower or "/watch" in u_lower or "/videos/" in u_lower or "/video.php" in u_lower)
+    is_facebook_reel = orig_is_fb_video or (
+        is_facebook and ("/reel/" in u_lower or "/reels/" in u_lower or "/watch" in u_lower or "/videos/" in u_lower or "/video.php" in u_lower)
+    )
     is_facebook_photo = is_facebook and not is_facebook_reel and (
-        "/p/" in u_lower or "/photo" in u_lower or "/posts/" in u_lower
+        "/p/" in u_lower or "/photo" in u_lower or "/posts/" in u_lower or "/permalink/" in u_lower
         or "story_fbid=" in u_lower or "permalink.php" in u_lower or "/media/set" in u_lower
     )
     is_instagram_photo = is_instagram and not ("/reel/" in u_lower or "/reels/" in u_lower or "/share/r/" in u_lower) and (
@@ -2877,21 +3013,22 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
         if x_files:
             return x_files
 
-    # Direct route for Facebook Photo/Album/Mixed/Text posts (NOT reels).
+    # Direct route for Facebook Photo/Album/Mixed/Text posts (NOT reels/videos).
     if is_facebook_photo and not force_audio:
         tried_direct_fb = True
         progress_cb("📸 Fetching Facebook post content...")
         fb_files = extract_facebook_media(url, target_dir)
         if fb_files:
             return fb_files
-        # Only hard-fail strictly on photo-only URLs; /posts/, permalink.php, story_fbid= may contain DASH videos for yt-dlp
-        if not any(tok in u_lower for tok in ("/posts/", "permalink.php", "story_fbid=")):
+        # Only hard-fail strictly on photo-only URLs; /posts/, /permalink/, permalink.php, story_fbid= may contain DASH videos for yt-dlp
+        if not any(tok in u_lower for tok in ("/posts/", "/permalink/", "permalink.php", "story_fbid=")):
             raise Exception(
                 "Could not extract this Facebook photo post. It may be private, deleted, or region-locked."
             )
 
-    cookie_cascade = _youtube_cookie_mode_cascade(url)
-    for use_cookies, ext_args in cookie_cascade:
+    cookie_cascade = _cookie_mode_cascade(url)
+    for attempt_idx, (use_cookies, ext_args) in enumerate(cookie_cascade):
+        has_more_modes = (attempt_idx + 1) < len(cookie_cascade)
         should_try_next_cookie_mode = False
         for mode, fmt in formats:
             try:
@@ -2973,11 +3110,13 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
                 err_low = last_error.lower()
                 if "live streams cannot be downloaded" in err_low:
                     raise
-                # For YouTube multi-tier cascade, allow switching client / cookies on page reload or sign-in errors
-                if _is_youtube_url(url) and any(
+                if has_more_modes and any(
                     tok in err_low for tok in (
                         "page needs to be reloaded", "sign in", "confirm you're not a bot",
-                        "bot", "requested format is not available", "login_required", "n challenge"
+                        "bot", "requested format", "login", "n challenge",
+                        "no video", "cannot parse data", "private", "registered users",
+                        "only available", "403", "429", "400", "unable to extract",
+                        "empty media", "age"
                     )
                 ):
                     should_try_next_cookie_mode = True
@@ -3003,7 +3142,12 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
 
         if is_facebook and not tried_direct_fb:
             progress_cb("📸 Fetching high-resolution Facebook media...")
-            fb_files = extract_facebook_media(url, target_dir)
+            fb_files = extract_facebook_media(
+                url,
+                target_dir,
+                is_video_hint=is_facebook_reel,
+                allow_text_only=not is_facebook_reel,
+            )
             if fb_files:
                 return fb_files
 

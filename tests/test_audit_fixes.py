@@ -25,9 +25,23 @@ class TestAuditFixes(unittest.TestCase):
         self.assertFalse(cascade[1][0])
         self.assertIn("android_vr", cascade[1][1]["youtube"]["player_client"])
 
-        # Non-YouTube retains cookies by default
-        fb_cascade = downloader._youtube_cookie_mode_cascade("https://www.facebook.com/reel/123")
-        self.assertEqual(fb_cascade, [(True, None)])
+        # Facebook starts cookie-less first to avoid logged-in Comet format breakage
+        with patch.object(downloader, "COOKIES_FILE", "/nonexistent/cookies.txt"):
+            fb_cascade = downloader._cookie_mode_cascade("https://www.facebook.com/reel/123")
+            self.assertEqual(fb_cascade, [(False, None)])
+
+        fd, cpath = tempfile.mkstemp(suffix=".txt")
+        os.write(fd, b"# Netscape HTTP Cookie File\n")
+        os.close(fd)
+        try:
+            with patch.object(downloader, "COOKIES_FILE", cpath):
+                fb_with_c = downloader._cookie_mode_cascade("https://www.facebook.com/reel/123")
+                self.assertEqual(fb_with_c, [(False, None), (True, None)])
+                ig_with_c = downloader._cookie_mode_cascade("https://www.instagram.com/reel/abc/")
+                self.assertEqual(ig_with_c, [(True, None), (False, None)])
+        finally:
+            if os.path.exists(cpath):
+                os.remove(cpath)
 
     def test_youtube_portrait_shorts_1080p_selector(self):
         opts = downloader.build_ydl_opts("bv*[vcodec^=avc1][height<=1920][width<=1920]+ba", use_cookies=False)
@@ -243,6 +257,126 @@ class TestAuditFixes(unittest.TestCase):
         opts = downloader.build_ydl_opts("best", use_cookies=False)
         self.assertTrue(opts.get("noprogress"))
         self.assertGreaterEqual(opts.get("socket_timeout", 0), 20)
+
+    def test_facebook_permalink_video_extracts_progressive_urls_and_sets_signal(self):
+        fake_html = r'''
+        <script>
+        {"post_id":"4088651781270123","attachments":[{"media":{"__typename":"Video","id":"4088651781270123"}}],
+        "videoDeliveryResponseFragment":{"progressive_urls":[
+          {"metadata":{"quality":"SD"},"progressive_url":"https:\/\/video.xx.fbcdn.net\/sd.mp4?a=1"},
+          {"metadata":{"quality":"HD"},"progressive_url":"https:\/\/video.xx.fbcdn.net\/hd.mp4?b=2"}
+        ]}}
+        </script>
+        '''
+        data = downloader.extract_facebook_attachment_media(fake_html, is_reel=False, target_post_id="4088651781270123")
+        self.assertTrue(data.get("has_video_signal"))
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["items"][0]["kind"], "video")
+        self.assertEqual(data["items"][0]["url"], "https://video.xx.fbcdn.net/hd.mp4?b=2")
+
+    def test_extract_facebook_media_never_degrades_video_to_text_only(self):
+        fake_resp = MagicMock(
+            status_code=200,
+            text='<meta property="og:description" content="A long enough caption for testing text fallback guard."><script>"videoDeliveryResponseFragment":{"dash_manifest":"<MPD/>"}</script>',
+        )
+        with patch("downloader._resolve_share_redirect", return_value="https://www.facebook.com/groups/1/permalink/4088651781270123/"), \
+             patch("downloader.fetch_facebook_ssr_metadata", return_value=fake_resp.text), \
+             patch("downloader.fetch_facebook_post_html", return_value=fake_resp), \
+             patch("downloader._fetch_facebook_html_nocookie", return_value=None):
+            res = downloader.extract_facebook_media("https://www.facebook.com/share/v/195Ctef4cM/")
+            self.assertIsNone(res)
+
+            # Explicit non-video text-only post still works when no video signal is present
+            text_only_resp = MagicMock(
+                status_code=200,
+                text='<meta property="og:description" content="Pure text announcement with zero attached media for subscribers.">',
+            )
+        with patch("downloader.fetch_facebook_ssr_metadata", return_value=text_only_resp.text), \
+             patch("downloader.fetch_facebook_post_html", return_value=text_only_resp):
+            ok_text = downloader.extract_facebook_media("https://www.facebook.com/page/posts/123456789012345/")
+            self.assertTrue(ok_text and ok_text[0][0] == "text_only")
+
+    def test_twitter_and_threads_never_degrade_video_to_text_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch("downloader._twitter_from_fxtwitter", return_value={
+                "text": "Watch this clip",
+                "photos": [],
+                "videos": ["https://video.twimg.com/clip.mp4"],
+                "author_name": "Test",
+                "author_handle": "test",
+            }), patch("downloader._twitter_from_graphql", return_value=None), \
+                 patch("downloader._twitter_from_syndication", return_value=None), \
+                 patch("downloader._twitter_fetch_thread", return_value=[]), \
+                 patch("downloader._download_binary", return_value=False):
+                self.assertIsNone(downloader.extract_twitter_media("https://x.com/test/status/123456", td))
+
+            threads_html = (
+                '<meta property="og:description" content="Threads video post">'
+                '<script type="application/json">{"video_versions":[{"url":"https://scontent.cdninstagram.com/v.mp4","width":720,"height":1280}]}</script>'
+            )
+            fake_th_sess = MagicMock()
+            fake_th_sess.get.return_value = MagicMock(status_code=200, text=threads_html)
+            with patch("downloader.get_auth_session", return_value=fake_th_sess), \
+                 patch("downloader._download_binary", return_value=False):
+                self.assertIsNone(downloader.extract_threads_media("https://www.threads.net/@u/post/ABC", td))
+
+    def test_download_media_fb_cookie_cascade_and_pinterest_canonicalization(self):
+        # 1. Verify pin.it -> /pin/<id>/feedback/... is resolved & canonicalized before yt-dlp
+        seen_urls = []
+
+        class FakePinYDL:
+            def __init__(self, opts):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def extract_info(self, url, download=False):
+                seen_urls.append(url)
+                raise Exception("stop")
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch("downloader._resolve_share_redirect", return_value="https://in.pinterest.com/pin/821766263306962047/feedback/?invite_code=xyz"), \
+             patch("downloader.extract_pinterest_media", return_value=None), \
+             patch("downloader.yt_dlp.YoutubeDL", FakePinYDL):
+            try:
+                downloader.download_media("https://pin.it/4Y2Fj9IfZ", lambda *a: None, job_dir=td)
+            except Exception:
+                pass
+        self.assertEqual(seen_urls[0], "https://in.pinterest.com/pin/821766263306962047/")
+
+        # 2. Verify Facebook cascades from cookie-less to cookies on error (or cookies -> cookie-less)
+        fd, cpath = tempfile.mkstemp(suffix=".txt")
+        os.write(fd, b"# Netscape HTTP Cookie File\n")
+        os.close(fd)
+        cookie_attempts = []
+        try:
+            class FakeFbYDL:
+                def __init__(self, opts):
+                    self.has_cookie = "cookiefile" in opts
+                    cookie_attempts.append(self.has_cookie)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def extract_info(self, url, download=False):
+                    raise Exception("ERROR: [facebook] 4088651781270123: No video formats found!")
+
+            with tempfile.TemporaryDirectory() as td, \
+                 patch.object(downloader, "COOKIES_FILE", cpath), \
+                 patch("downloader._resolve_share_redirect", return_value="https://www.facebook.com/groups/1/permalink/4088651781270123/"), \
+                 patch("downloader.extract_facebook_media", return_value=None), \
+                 patch("downloader.extract_direct_media", return_value=None), \
+                 patch("downloader.yt_dlp.YoutubeDL", FakeFbYDL):
+                try:
+                    downloader.download_media("https://www.facebook.com/share/v/195Ctef4cM/", lambda *a: None, job_dir=td)
+                except Exception:
+                    pass
+            # Attempt 1: False (cookie-less), Attempt 2: True (cookies.txt)
+            self.assertEqual(cookie_attempts, [False, True])
+        finally:
+            if os.path.exists(cpath):
+                os.remove(cpath)
 
 
 if __name__ == "__main__":
