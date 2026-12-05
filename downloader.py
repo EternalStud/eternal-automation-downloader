@@ -505,13 +505,13 @@ def extract_threads_media(url, dest_dir=None):
         }
 
         if video_urls:
-            for idx, v_url in enumerate(video_urls[:10]):
+            for idx, v_url in enumerate(video_urls[:20]):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_v{idx}.mp4")
                 if _download_binary(v_url, out_file, min_size=5000, headers=dl_headers):
                     results.append((out_file, short_cap, False))
         # Only deliver static images if no video was extracted (or for mixed carousels without matching cover thumbs)
         if not any(r[0] != "text_only" for r in results):
-            for idx, img_url in enumerate(image_urls[:10]):
+            for idx, img_url in enumerate(image_urls[:20]):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_{idx}.jpg")
                 if _download_binary(img_url, out_file, min_size=1000, headers=dl_headers):
                     results.append((out_file, short_cap, False))
@@ -699,12 +699,12 @@ def extract_pinterest_media(url, dest_dir=None):
 
         short_title = (title or full_caption or "Pinterest Media").split("\n")[0][:120]
 
-        for idx, v_url in enumerate(video_urls[:10]):
+        for idx, v_url in enumerate(video_urls[:20]):
             out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}_v{idx}.mp4")
             if _download_binary(v_url, out_path, min_size=1000, headers=headers):
                 files.append((out_path, short_title, False))
 
-        for idx, img_url in enumerate(image_urls[:10]):
+        for idx, img_url in enumerate(image_urls[:20]):
             hd_url = re.sub(r'/(?:736x|564x)/', '/originals/', img_url)
             img_resp = session.get(hd_url, headers=headers, timeout=15)
             if img_resp.status_code != 200 or len(img_resp.content) < 500:
@@ -1223,21 +1223,51 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
         "expected_count": expected_count,
     }
 
-def extract_facebook_mediaset_photo_ids(page_text, mediaset_token=None, known_ids=None):
-    """Collect ordered photo IDs belonging to a Facebook album/mediaset."""
+def _is_in_fb_id_cluster(pid, known_ids, token_num=None, exclude_ids=None):
+    """
+    Validates whether a Facebook photo/media ID belongs to the same album/post cluster
+    using numeric proximity rather than fragile leading-digit string prefixes.
+    Handles decimal boundary rollovers (e.g. 10009049... -> 10009055...) while still
+    rejecting unrelated page/owner IDs and different-epoch posts.
+    """
+    if not pid or not str(pid).isdigit() or len(str(pid)) < 15:
+        return False
+    pid_str = str(pid)
+    if token_num and pid_str == str(token_num):
+        return False
+    if exclude_ids and pid_str in exclude_ids:
+        return False
+
+    anchors = []
+    for kid in (known_ids or []):
+        if kid and str(kid).isdigit() and len(str(kid)) >= 15:
+            anchors.append(int(kid))
+    if token_num and str(token_num).isdigit() and len(str(token_num)) >= 15:
+        t_val = int(token_num)
+        if not anchors or abs(t_val - anchors[0]) <= 100_000_000_000:
+            anchors.append(t_val)
+    if not anchors:
+        return False
+
+    pid_val = int(pid_str)
+    anchor_len = len(str(anchors[0]))
+    if abs(len(pid_str) - anchor_len) > 1:
+        return False
+
+    min_a = min(anchors)
+    max_a = max(anchors)
+    span = max_a - min_a
+    cluster_radius = max(50_000_000_000, span * 25)
+    return (min_a - cluster_radius) <= pid_val <= (max_a + cluster_radius)
+
+
+def extract_facebook_mediaset_photo_ids(page_text, mediaset_token=None, known_ids=None, expected=None):
+    """Collect ordered photo IDs belonging to a Facebook album/mediaset using numeric cluster proximity."""
     if not page_text:
         return list(known_ids or [])
     decoded = decode_facebook_json_text(page_text)
     token_num = mediaset_token.replace("pcb.", "") if mediaset_token else None
-    known_ids = [k for k in (known_ids or []) if k]
-
-    prefix = None
-    if known_ids:
-        prefix = known_ids[0][:8]
-    elif token_num:
-        prefix = token_num[:8]
-    if not prefix:
-        return list(known_ids)
+    known_ids = [str(k) for k in (known_ids or []) if k]
 
     ids = []
     seen = set()
@@ -1247,16 +1277,19 @@ def extract_facebook_mediaset_photo_ids(page_text, mediaset_token=None, known_id
             seen.add(pid)
             ids.append(pid)
 
-    for pid in re.findall(rf'"({re.escape(prefix)}\d+)"', decoded):
-        if token_num and pid == token_num:
-            continue
+    if not known_ids and not token_num:
+        return ids
+
+    cap = min(int(expected), 100) if expected and int(expected) > 0 else 100
+    for pid in re.findall(r'"(\d{15,19})"', decoded):
         if pid in seen:
             continue
-        # Album photo IDs are typically 16 digits; skip short/unrelated matches.
-        if len(pid) < 15:
+        if not _is_in_fb_id_cluster(pid, known_ids or ids, token_num=token_num):
             continue
         seen.add(pid)
         ids.append(pid)
+        if len(ids) >= cap:
+            break
     return ids
 
 def extract_facebook_photo_url_from_page(page_text, photo_id=None):
@@ -1308,7 +1341,8 @@ def expand_facebook_album_attachments(attachment_data, referer_url=None, target_
     """
     Facebook post HTML often inlines only the first ~5 carousel photos.
     When mediaset_token + expected_count indicate more items, resolve the rest
-    via the media set / individual photo pages.
+    via the media set / individual photo pages using numeric cluster proximity
+    and bidirectional prevMedia/nextMedia carousel traversal.
     """
     items = list(attachment_data.get("items") or [])
     token = attachment_data.get("mediaset_token")
@@ -1317,29 +1351,29 @@ def expand_facebook_album_attachments(attachment_data, referer_url=None, target_
     if not token or expected <= len(items):
         return items
 
-    known_ids = [it.get("id") for it in items if it.get("id")]
+    known_ids = [str(it.get("id")) for it in items if it.get("id")]
     token_num = token.replace("pcb.", "") if token else ""
     post_boundary_id = target_post_id or (token_num if token and token.startswith("pcb.") else None)
-    id_cluster_prefix = known_ids[0][:7] if known_ids else (token_num[:7] if token_num else None)
 
     photo_ids = []
     set_url = f"https://www.facebook.com/media/set/?set={token}&type=3"
     set_resp = fetch_facebook_post_html(set_url)
     if set_resp and set_resp.status_code == 200:
-        photo_ids = extract_facebook_mediaset_photo_ids(set_resp.text, token, known_ids=known_ids)
+        photo_ids = extract_facebook_mediaset_photo_ids(set_resp.text, token, known_ids=known_ids, expected=expected)
 
     if len(photo_ids) < expected and attachment_data.get("_raw_html"):
         more = extract_facebook_mediaset_photo_ids(
-            attachment_data["_raw_html"], token, known_ids=known_ids or photo_ids
+            attachment_data["_raw_html"], token, known_ids=photo_ids or known_ids, expected=expected
         )
         for pid in more:
             if pid not in photo_ids:
                 photo_ids.append(pid)
 
-    # If media set page only rendered the initial chunk (e.g. 24 photos), traverse the photo viewer carousel
+    # If media set page only rendered a subset, traverse the photo viewer carousel bidirectionally
     if len(photo_ids) < expected and photo_ids:
         curr_id = photo_ids[-1]
         seen_pids = set(photo_ids)
+        post_owner_id = None
         target_limit = min(expected, 100)
         while len(photo_ids) < target_limit:
             p_url = f"https://www.facebook.com/photo/?fbid={curr_id}&set={token}"
@@ -1358,48 +1392,71 @@ def expand_facebook_album_attachments(attachment_data, referer_url=None, target_
                     items.append({"kind": "photo", "url": p_img, "id": curr_id})
 
             p_decoded = decode_facebook_json_text(p_resp.text)
-            next_m = re.search(r'"prevMedia"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"__typename"\s*:\s*"Photo",\s*"id"\s*:\s*"(\d+)"', p_decoded)
-            if not next_m:
-                next_m = re.search(r'"nextMedia"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"__typename"\s*:\s*"Photo",\s*"id"\s*:\s*"(\d+)"', p_decoded)
-            if not next_m:
-                break
-            next_id = next_m.group(1)
-            if next_id in seen_pids or next_id == token_num:
-                break
-            # Do not traverse beyond the current album/post ID cluster
-            if id_cluster_prefix and not next_id.startswith(id_cluster_prefix):
+            if post_owner_id is None:
+                own_m = re.search(r'"owner"\s*:\s*\{\s*"__typename"\s*:\s*"[^"]+"\s*,\s*"id"\s*:\s*"(\d+)"', p_decoded)
+                if own_m:
+                    post_owner_id = own_m.group(1)
+
+            neighbors = []
+            for edge_key in ("prevMedia", "nextMedia"):
+                nm = re.search(
+                    rf'"{edge_key}"\s*:\s*\{{\s*"edges"\s*:\s*\[\s*\{{\s*"node"\s*:\s*\{{[^{{}}]*?"__typename"\s*:\s*"(?:Photo|Video)"[^{{}}]*?"id"\s*:\s*"(\d+)"',
+                    p_decoded,
+                )
+                if nm:
+                    neighbors.append(nm.group(1))
+
+            next_id = None
+            for cand in neighbors:
+                if cand in seen_pids or cand == token_num or cand == post_owner_id:
+                    continue
+                if _is_in_fb_id_cluster(cand, photo_ids, token_num=token_num) or (
+                    post_owner_id and f'"id":"{post_owner_id}"' in p_decoded
+                ):
+                    next_id = cand
+                    break
+
+            if not next_id:
                 break
             seen_pids.add(next_id)
             photo_ids.append(next_id)
             curr_id = next_id
 
-    have_ids = {it.get("id") for it in items if it.get("id")}
-    missing_ids = [pid for pid in photo_ids if pid not in have_ids and (not id_cluster_prefix or pid.startswith(id_cluster_prefix))]
+    have_ids = {str(it.get("id")) for it in items if it.get("id")}
+    missing_ids = [pid for pid in photo_ids if pid not in have_ids]
 
     if missing_ids:
         def _fetch_single_album_photo(pid):
-            try:
-                if id_cluster_prefix and not pid.startswith(id_cluster_prefix):
-                    return None
-                p_url = f"https://www.facebook.com/photo/?fbid={pid}&set={token}"
-                p_resp = fetch_facebook_post_html(p_url)
-                if p_resp:
-                    p_img = extract_facebook_photo_url_from_page(p_resp.text, photo_id=pid)
-                    if p_img:
-                        return {"kind": "photo", "url": p_img, "id": pid}
-            except Exception:
-                pass
+            for attempt in range(2):
+                try:
+                    p_url = f"https://www.facebook.com/photo/?fbid={pid}&set={token}"
+                    p_resp = fetch_facebook_post_html(p_url)
+                    if p_resp:
+                        p_img = extract_facebook_photo_url_from_page(p_resp.text, photo_id=pid)
+                        if p_img:
+                            return {"kind": "photo", "url": p_img, "id": pid}
+                except Exception:
+                    pass
+                if attempt == 0:
+                    time.sleep(0.5)
             return None
 
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futures = [pool.submit(_fetch_single_album_photo, pid) for pid in missing_ids]
-            for fut in futures:
-                res = fut.result()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            fetched_by_id = {}
+            for res in pool.map(_fetch_single_album_photo, missing_ids):
+                if res:
+                    fetched_by_id[str(res["id"])] = res
+
+            for pid in missing_ids:
+                res = fetched_by_id.get(str(pid))
                 if res:
                     key = _facebook_media_dedupe_key(res["url"])
                     if key and not any(_facebook_media_dedupe_key(it["url"]) == key for it in items):
                         items.append(res)
 
+    # Preserve canonical photo_ids order when IDs match
+    order_map = {str(pid): idx for idx, pid in enumerate(photo_ids)}
+    items.sort(key=lambda it: order_map.get(str(it.get("id")), len(order_map)))
     return items
 
 def extract_facebook_image_urls(page_text):
@@ -1664,32 +1721,36 @@ def extract_facebook_media(url, dest_dir=None):
 
         def _download_fb_item(item_tuple):
             i, (kind, media_url) = item_tuple
-            try:
-                if kind == "video":
-                    out_path = os.path.join(target_dir, f"fb_{int(time.time()*1000)}_{i}.mp4")
-                    if _download_binary(media_url, out_path, min_size=1000, headers=headers):
-                        return (i, (out_path, short_cap, False))
-                    return None
+            for attempt in range(2):
+                try:
+                    if kind == "video":
+                        out_path = os.path.join(target_dir, f"fb_{int(time.time()*1000)}_{i}.mp4")
+                        if _download_binary(media_url, out_path, min_size=1000, headers=headers):
+                            return (i, (out_path, short_cap, False))
+                        return None
 
-                m_headers = dict(headers)
-                if "lookaside.fbsbx.com" in media_url or "crawler" in media_url:
-                    m_headers["User-Agent"] = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
-                    media_resp = requests.get(media_url, headers=m_headers, timeout=20)
-                else:
-                    media_resp = session.get(media_url, headers=m_headers, timeout=20)
-                content = media_resp.content
-                content_type = media_resp.headers.get("content-type", "").lower()
-                if media_resp.status_code == 200 and len(content) > 1000:
-                    if content.startswith((b"\xff\xd8\xff", b"\x89PNG", b"RIFF")):
-                        ext = ".jpg" if content.startswith(b"\xff\xd8\xff") or "jpeg" in content_type else (
-                            ".png" if content.startswith(b"\x89PNG") else ".webp"
-                        )
-                        out_path = os.path.join(target_dir, f"fb_{int(time.time()*1000)}_{i}{ext}")
-                        with open(out_path, "wb") as f:
-                            f.write(content)
-                        return (i, (out_path, short_cap, False))
-            except Exception as e:
-                print(f"⚠️ Error downloading FB {kind} {i}: {e}")
+                    m_headers = dict(headers)
+                    if "lookaside.fbsbx.com" in media_url or "crawler" in media_url:
+                        m_headers["User-Agent"] = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+                        media_resp = requests.get(media_url, headers=m_headers, timeout=25)
+                    else:
+                        media_resp = session.get(media_url, headers=m_headers, timeout=25)
+                    content = media_resp.content
+                    content_type = media_resp.headers.get("content-type", "").lower()
+                    if media_resp.status_code == 200 and len(content) > 1000:
+                        if content.startswith((b"\xff\xd8\xff", b"\x89PNG", b"RIFF")):
+                            ext = ".jpg" if content.startswith(b"\xff\xd8\xff") or "jpeg" in content_type else (
+                                ".png" if content.startswith(b"\x89PNG") else ".webp"
+                            )
+                            out_path = os.path.join(target_dir, f"fb_{int(time.time()*1000)}_{i}{ext}")
+                            with open(out_path, "wb") as f:
+                                f.write(content)
+                            return (i, (out_path, short_cap, False))
+                except Exception as e:
+                    if attempt == 1:
+                        print(f"⚠️ Error downloading FB {kind} {i}: {e}")
+                if attempt == 0:
+                    time.sleep(0.8)
             return None
 
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -1734,31 +1795,40 @@ def split_telegram_text(text, limit=3500):
         remaining = remaining[cut:].strip()
     return [c for c in chunks if c]
 
-def _download_binary(url, out_path, min_size=1000, headers=None):
-    """Download a remote binary to out_path. Returns True on success."""
-    try:
-        resp = get_auth_session().get(url, headers=headers or {}, timeout=45, stream=True)
-        if resp.status_code != 200:
-            return False
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
-        if os.path.getsize(out_path) < min_size:
+def _download_binary(url, out_path, min_size=1000, headers=None, retries=2):
+    """Download a remote binary to out_path with transient retry. Returns True on success."""
+    session = get_auth_session()
+    for attempt in range(retries):
+        try:
+            resp = session.get(url, headers=headers or {}, timeout=45, stream=True)
+            if resp.status_code != 200:
+                if attempt < retries - 1:
+                    time.sleep(0.8)
+                    continue
+                return False
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+            if os.path.getsize(out_path) < min_size:
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
+                return False
+            return True
+        except Exception as e:
             try:
-                os.remove(out_path)
+                if os.path.exists(out_path):
+                    os.remove(out_path)
             except Exception:
                 pass
+            if attempt < retries - 1:
+                time.sleep(0.8)
+                continue
+            print(f"⚠️ Binary download failed: {e}")
             return False
-        return True
-    except Exception as e:
-        print(f"⚠️ Binary download failed: {e}")
-        try:
-            if os.path.exists(out_path):
-                os.remove(out_path)
-        except Exception:
-            pass
-        return False
+    return False
 
 def _twitter_from_graphql(status_id):
     """Fetch live tweet and full conversation thread directly via Twitter GraphQL API using cookies.txt session."""
@@ -2155,8 +2225,8 @@ def extract_twitter_media(url, dest_dir=None):
     os.makedirs(target_dir, exist_ok=True)
     short_cap = caption.split("\n")[0][:120] if caption else "X Post"
 
-    # Download all photos in thread (capped to 10 for Telegram album limit)
-    for i, photo_url in enumerate(photos[:10]):
+    # Download all photos in thread (up to 20, delivered in batches of 10)
+    for i, photo_url in enumerate(photos[:20]):
         out_path = os.path.join(target_dir, f"x_{int(time.time()*1000)}_{i}.jpg")
         if _download_binary(photo_url, out_path, min_size=500):
             results.append((out_path, short_cap, False))
@@ -2217,6 +2287,7 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
     opts = {
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "outtmpl": f"{target_dir}/%(title).80B.%(ext)s",
         "restrictfilenames": False,
         "windowsfilenames": True,
@@ -2228,7 +2299,7 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
             "ffmpeg": ["-movflags", "+faststart"],
         },
         "noplaylist": not is_playlist,
-        "socket_timeout": 15,
+        "socket_timeout": 25,
         "retries": 3,
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
@@ -2389,7 +2460,8 @@ def probe_media_info(url):
         "threads.net", "threads.com",
         "twitter.com", "x.com", "t.co/",
         "youtube.com/shorts/", "youtube.com/post/",
-        "facebook.com/share/p/", "facebook.com/posts/", "facebook.com/photos/", "facebook.com/photo",
+        "facebook.com/share/", "fb.watch", "facebook.com/posts/", "facebook.com/photos/", "facebook.com/photo",
+        "reddit.com", "redd.it",
     )
     if any(m in u_lower for m in skip_markers):
         return None
@@ -2847,7 +2919,8 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
                     if info and info.get("is_live"):
                         raise Exception("Active live streams cannot be downloaded while broadcasting.")
 
-                    info = ydl.extract_info(url, download=True)
+                    # Single-pass download using already extracted info_dict (avoids double yt-dlp scrape)
+                    info = ydl.process_ie_result(info, download=True) if info else ydl.extract_info(url, download=True)
                     entries = info.get("entries") if (info and info.get("_type") == "playlist") else [info]
                     files = []
                     extra_caption_chunks = []

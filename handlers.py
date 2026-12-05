@@ -305,7 +305,8 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
                 raise DownloadCancelledException("Download cancelled while queued.")
 
         # Upload phase
-        update_progress("📤 <b>Uploading in Original Quality...</b>")
+        item_label = f"{len(media_items)} item(s)" if len(media_items) > 1 else "Original Quality"
+        update_progress(f"📤 <b>Uploading {item_label}...</b>")
         t_up_start = time.time()
         sent = 0
         notice_sent = False
@@ -324,6 +325,8 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
                 progress_msg_id=progress_msg_id,
                 job_id=job_id,
                 default_title=f"{platform} Media",
+                update_progress=update_progress,
+                has_standalone_text=bool(text_items),
             )
             sent += m_sent
 

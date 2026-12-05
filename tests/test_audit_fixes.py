@@ -175,6 +175,75 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(delivery._audio_mime_for_ext(".m4a"), "audio/mp4")
         self.assertEqual(delivery._audio_mime_for_ext(".ogg"), "audio/ogg")
 
+    def test_facebook_numeric_cluster_handles_decimal_rollover(self):
+        known = ["1000904919739346", "1000904939739344", "1000905009739337"]
+        # Photo 18 rolled over from 10009049... to 10009055... (previously dropped by [:7]/[:8] prefix!)
+        self.assertTrue(downloader._is_in_fb_id_cluster("1000905569739281", known, token_num="1000907203072451"))
+        # Reject owner ID (15 digits, different range) and unrelated post/epoch ID
+        self.assertFalse(downloader._is_in_fb_id_cluster("100094595401178", known, token_num="1000907203072451"))
+        self.assertFalse(downloader._is_in_fb_id_cluster("122142312915465969", known, token_num="1000907203072451"))
+        self.assertFalse(downloader._is_in_fb_id_cluster("1000907203072451", known, token_num="1000907203072451"))
+
+        fake_mediaset_html = (
+            '"1000904919739346","1000905033072668","1000905569739281",'
+            '"100094595401178","122142312915465969"'
+        )
+        extracted = downloader.extract_facebook_mediaset_photo_ids(
+            fake_mediaset_html, mediaset_token="pcb.1000907203072451", known_ids=known, expected=18
+        )
+        self.assertIn("1000905033072668", extracted)
+        self.assertIn("1000905569739281", extracted)
+        self.assertNotIn("100094595401178", extracted)
+        self.assertNotIn("122142312915465969", extracted)
+
+    def test_facebook_bidirectional_carousel_expansion(self):
+        att = {
+            "items": [
+                {"kind": "photo", "url": "https://scontent.xx.fbcdn.net/v/t39.30808-6/11_1_1_n.jpg", "id": "1000904900000001"},
+                {"kind": "photo", "url": "https://scontent.xx.fbcdn.net/v/t39.30808-6/12_2_2_n.jpg", "id": "1000905000000002"},
+            ],
+            "mediaset_token": "pcb.1000907203072451",
+            "expected_count": 3,
+            "_raw_html": "",
+        }
+        # First photo page has prevMedia already seen (1000904900000001) and nextMedia holding photo #3 (1000905500000003)
+        mock_pages = {
+            "set=pcb.1000907203072451&type=3": MagicMock(status_code=200, text="empty"),
+            "fbid=1000905000000002": MagicMock(
+                status_code=200,
+                text=(
+                    '1000907203072451 '
+                    '"prevMedia":{"edges":[{"node":{"__typename":"Photo","id":"1000904900000001"}}]},'
+                    '"nextMedia":{"edges":[{"node":{"__typename":"Photo","id":"1000905500000003"}}]}'
+                ),
+            ),
+            "fbid=1000905500000003": MagicMock(
+                status_code=200,
+                text='"1000905500000003" "viewer_image":{"uri":"https://scontent.xx.fbcdn.net/v/t39.30808-6/13_3_3_n.jpg?ctp=s1080x1080"}',
+            ),
+        }
+
+        def fake_fetch(u):
+            for k, v in mock_pages.items():
+                if k in u:
+                    return v
+            return None
+
+        with patch("downloader.fetch_facebook_post_html", side_effect=fake_fetch):
+            out = downloader.expand_facebook_album_attachments(att, target_post_id="1000907203072451")
+        self.assertEqual(len(out), 3)
+        self.assertEqual([x["id"] for x in out], ["1000904900000001", "1000905000000002", "1000905500000003"])
+
+    def test_probe_skips_all_fb_share_links_and_ydl_opts_optimized(self):
+        with patch("downloader.yt_dlp.YoutubeDL") as mock_ydl:
+            self.assertIsNone(downloader.probe_media_info("https://www.facebook.com/share/1JRCjpeTEk/"))
+            self.assertIsNone(downloader.probe_media_info("https://fb.watch/abc123/"))
+            mock_ydl.assert_not_called()
+
+        opts = downloader.build_ydl_opts("best", use_cookies=False)
+        self.assertTrue(opts.get("noprogress"))
+        self.assertGreaterEqual(opts.get("socket_timeout", 0), 20)
+
 
 if __name__ == "__main__":
     unittest.main()

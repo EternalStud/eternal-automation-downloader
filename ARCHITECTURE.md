@@ -177,10 +177,11 @@ To deliver content completely and reliably when standard generic scrapers fail:
    - **HD Video Stream Resolution**: Accurately extracts high-bitrate MP4 URLs from `<video src="...">` and `meta[property="og:video"]`.
    - **Multi-Part Text Chunking**: Cleans text artifacts and splits long post contents via `split_telegram_text` so users receive the full post message alongside the HD video.
 
-2. **Facebook Photo Sets & Cluster-Prefix Boundary Isolation (`extract_facebook_media`)**:
-   - **GraphQL & Subattachment Traversal**: Expands multi-photo albums and carousels, collecting all high-resolution images (`all_subattachments`, `media/set/`).
-   - **7-Digit Cluster-Prefix Matching (`id_cluster_prefix = known_ids[0][:7]`)**: Facebook photo IDs within the same user post/album share identical leading ID prefixes. Enforcing cluster prefixes prevents pagination from overshooting into adjacent feed posts while enabling full extraction of 50+ image albums.
-   - **Single Photo Posts**: Supports dedicated single-photo extractors for post URLs with individual image assets.
+2. **Facebook Photo Sets & Numeric Cluster Proximity (`extract_facebook_media`)**:
+   - **GraphQL & Subattachment Traversal**: Expands multi-photo albums and carousels, collecting all high-resolution images (`all_subattachments`, `media/set/`) using balanced bracket JSON parsing (`_extract_balanced_json_array`).
+   - **Numeric Cluster Proximity Matching (`_is_in_fb_id_cluster`)**: Uses bounded numeric distance (`max(50B, span * 25)`) + bidirectional `prevMedia`/`nextMedia` carousel traversal instead of brittle string prefixes, preventing truncation when album IDs cross decimal boundaries (e.g. `10009049...` → `10009055...`) while still isolating unrelated timeline posts and owner IDs.
+   - **Single-Pass `yt-dlp` Execution & Paced Album Delivery**: Uses `process_ie_result(info, download=True)` to eliminate duplicate extraction passes, retries transient CDN dropouts, and delivers multi-batch albums (`sendMediaGroup`) with 0.5s inter-batch flood pacing.
+   - **Single Photo & Text Posts**: Supports dedicated single-photo and meaningful text-only post extraction.
 
 3. **Facebook Mobile Share Token Resolution & Ad Video Elimination**:
    - **Mobile Redirect Resolution**: Links with `/share/r/`, `/share/p/`, or `/share/v/` are resolved using HTTP `HEAD`/`GET` requests.

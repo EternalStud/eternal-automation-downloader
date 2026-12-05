@@ -209,12 +209,15 @@ def deliver_media_items(
     progress_msg_id=None,
     job_id=None,
     default_title="Media",
+    update_progress=None,
+    has_standalone_text=False,
 ):
     """
     Delivers 1 or more local media items, automatically grouping eligible <49 MB
-    photos/MP4 videos into Telegram media albums (chunks of up to 10 items).
-    Returns (sent_count, large_notice_sent).
+    photos/MP4 videos into Telegram media albums (chunks of up to 10 items) with
+    flood-control pacing and clean batch labels. Returns (sent_count, large_notice_sent).
     """
+    import time
     sent = 0
     notice_sent = False
 
@@ -231,9 +234,20 @@ def deliver_media_items(
 
     if can_group:
         chunks = [media_items[i : i + 10] for i in range(0, len(media_items), 10)]
-        for chunk in chunks:
+        total_chunks = len(chunks)
+        total_items = len(media_items)
+        for chunk_idx, chunk in enumerate(chunks):
             if job_id and is_job_cancelled(job_id):
                 raise DownloadCancelledException("Download cancelled by user.")
+
+            if total_chunks > 1:
+                if update_progress:
+                    try:
+                        update_progress(f"📤 <b>Uploading Album (Batch {chunk_idx + 1}/{total_chunks} • {total_items} items)...</b>")
+                    except Exception:
+                        pass
+                if chunk_idx > 0:
+                    time.sleep(0.5)
 
             media_list = []
             files_dict = {}
@@ -274,7 +288,14 @@ def deliver_media_items(
                             item_obj["thumbnail"] = f"attach://{t_key}"
 
                     if idx == 0:
-                        cap = format_caption(title, fpath)
+                        if chunk_idx == 0:
+                            cap = format_caption(title, fpath)
+                        elif total_chunks > 1:
+                            start_n = chunk_idx * 10 + 1
+                            end_n = start_n + len(chunk) - 1
+                            cap = f"📸 <b>Album Part {chunk_idx + 1}/{total_chunks} ({start_n}–{end_n} of {total_items})</b>"
+                        else:
+                            cap = None
                         if cap:
                             item_obj["caption"] = cap
                             item_obj["parse_mode"] = "HTML"
