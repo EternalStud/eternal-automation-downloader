@@ -41,6 +41,7 @@ USER_SESSION_STRING = os.environ.get("USER_SESSION_STRING", "").strip()
 OWNER_ID = os.environ.get("OWNER_ID", "").strip()
 UPI_ID = os.environ.get("UPI_ID", "").strip()
 ADMIN_HANDLE = os.environ.get("ADMIN_HANDLE", "@YourAdminHandle").strip()
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip()
 SUBSCRIPTION_PRICE_INR = 20
 FREE_MONTHLY_DOWNLOAD_LIMIT = 10
 FREE_MONTHLY_BYTES_LIMIT = 1024 * 1024 * 1024  # 1.0 GB
@@ -73,7 +74,7 @@ COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 
 # Thread safety locks
 FILE_LOCK = threading.Lock()
-USERS_CACHE_LOCK = threading.Lock()
+USERS_CACHE_LOCK = threading.RLock()
 
 # Worker thread pool
 DOWNLOAD_EXECUTOR = ThreadPoolExecutor(max_workers=8)
@@ -101,20 +102,20 @@ if all_cookies:
 # -----------------------
 
 TRUSTED_DOMAINS = frozenset([
-    "youtube.com", "youtu.be", "www.youtube.com", "m.youtube.com",
+    "youtube.com", "youtu.be", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "instagram.com", "www.instagram.com",
     "tiktok.com", "www.tiktok.com", "vm.tiktok.com",
-    "twitter.com", "x.com", "mobile.twitter.com",
+    "twitter.com", "x.com", "mobile.twitter.com", "t.co", "fxtwitter.com", "vxtwitter.com",
     "facebook.com", "www.facebook.com", "m.facebook.com", "fb.watch",
-    "reddit.com", "www.reddit.com", "old.reddit.com", "redd.it",
-    "threads.net", "www.threads.net",
-    "pinterest.com", "www.pinterest.com", "pin.it", "in.pinterest.com", "i.pinimg.com",
+    "reddit.com", "www.reddit.com", "old.reddit.com", "redd.it", "i.redd.it", "v.redd.it",
+    "threads.net", "www.threads.net", "threads.com", "www.threads.com",
+    "pinterest.com", "www.pinterest.com", "pin.it", "in.pinterest.com", "i.pinimg.com", "v1.pinimg.com",
     "soundcloud.com", "www.soundcloud.com",
     "snapchat.com", "www.snapchat.com",
 ])
 
 URL_REGEX = re.compile(
-    r'((?:https?://|intent://|www\.)[^\s<>"]+|(?:\b(?:instagram\.com|youtube\.com|youtu\.be|facebook\.com|tiktok\.com|twitter\.com|x\.com|pinterest\.com|pin\.it)/[^\s<>"]+))',
+    r'((?:https?://|intent://|www\.)[^\s<>"]+|(?:\b(?:instagram\.com|youtube\.com|youtu\.be|music\.youtube\.com|facebook\.com|fb\.watch|tiktok\.com|twitter\.com|x\.com|threads\.net|threads\.com|pinterest\.com|pin\.it|reddit\.com|redd\.it|soundcloud\.com|snapchat\.com)/[^\s<>"]+))',
     re.IGNORECASE
 )
 

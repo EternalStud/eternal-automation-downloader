@@ -19,17 +19,61 @@ from config import (
     TRUSTED_DOMAINS, URL_REGEX
 )
 
-def get_auth_session():
-    """Returns a requests.Session() automatically authenticated with cookies.txt if available."""
-    session = requests.Session()
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        try:
+class SafeSession(requests.Session):
+    """requests.Session subclass that validates every redirect hop against SSRF rules."""
+    def resolve_redirects(self, resp, req, stream=False, timeout=None, verify=True, proxies=None, yield_requests=False, **adapter_kwargs):
+        for r in super().resolve_redirects(resp, req, stream=stream, timeout=timeout, verify=verify, proxies=proxies, yield_requests=yield_requests, **adapter_kwargs):
+            next_url = r.url if yield_requests else (r.headers.get("location") or r.url)
+            target = urllib.parse.urljoin(resp.url, next_url) if next_url else None
+            if target and not is_safe_url(target):
+                raise ValueError(f"Blocked unsafe redirect target: {target}")
+            yield r
+
+
+_COOKIE_JAR_LOCK = threading.Lock()
+_CACHED_COOKIE_JAR = None
+_CACHED_COOKIE_SIG = None
+_THREAD_LOCAL = threading.local()
+
+
+def _get_cached_cookie_jar():
+    """Loads cookies.txt only when file mtime or size changes."""
+    global _CACHED_COOKIE_JAR, _CACHED_COOKIE_SIG
+    if not os.path.exists(COOKIES_FILE) or os.path.getsize(COOKIES_FILE) == 0:
+        return None
+    try:
+        st = os.stat(COOKIES_FILE)
+        sig = (st.st_mtime, st.st_size)
+        with _COOKIE_JAR_LOCK:
+            if _CACHED_COOKIE_JAR is not None and _CACHED_COOKIE_SIG == sig:
+                return _CACHED_COOKIE_JAR
             cj = http.cookiejar.MozillaCookieJar(COOKIES_FILE)
             cj.load(ignore_discard=True, ignore_expires=True)
-            session.cookies.update(cj)
-        except Exception as e:
-            print(f"⚠️ Error loading cookies for scraper: {e}")
-    return session
+            _CACHED_COOKIE_JAR = cj
+            _CACHED_COOKIE_SIG = sig
+            return cj
+    except Exception as e:
+        print(f"⚠️ Error loading cookies for scraper: {e}")
+        return None
+
+
+def get_auth_session():
+    """Returns a thread-local pooled SafeSession with cached cookies.txt."""
+    sess = getattr(_THREAD_LOCAL, "auth_session", None)
+    if sess is None:
+        sess = SafeSession()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _THREAD_LOCAL.auth_session = sess
+
+    cj = _get_cached_cookie_jar()
+    sig = _CACHED_COOKIE_SIG
+    if cj is not None and getattr(sess, "_cookie_sig", None) != sig:
+        sess.cookies.clear()
+        sess.cookies.update(cj)
+        sess._cookie_sig = sig
+    return sess
 
 # -----------------------
 # TITLE & CAPTION FORMATTING
@@ -99,20 +143,21 @@ def format_clean_video_filename(title, ext=".mp4"):
 
 
 def generate_video_thumbnail(video_path, thumb_path=None):
-    """Extracts a crisp, vibrant preview frame at 1.0s to eliminate black video boxes in Telegram."""
+    """Extracts a crisp, vibrant preview frame at 1.0s (or 0.0s for <1s clips)."""
     if not video_path or not os.path.exists(video_path):
         return None
     if not thumb_path:
         thumb_path = os.path.splitext(video_path)[0] + "_thumb.jpg"
     try:
         import subprocess
-        cmd = [
-            "ffmpeg", "-y", "-ss", "00:00:01", "-i", str(video_path),
-            "-vframes", "1", "-q:v", "2", str(thumb_path)
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-        if res.returncode == 0 and os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            return thumb_path
+        for seek_ts in ("00:00:01", "00:00:00"):
+            cmd = [
+                "ffmpeg", "-y", "-ss", seek_ts, "-i", str(video_path),
+                "-vframes", "1", "-q:v", "2", str(thumb_path)
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+            if res.returncode == 0 and os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
+                return thumb_path
     except Exception:
         pass
     return None
@@ -146,12 +191,16 @@ class DownloadCancelledException(Exception):
     """Raised when an active download job is cancelled by the user."""
     pass
 
-_CANCELLED_JOBS = set()
+_CANCELLED_JOBS = {}
 _CANCELLED_LOCK = threading.Lock()
 
 def mark_job_cancelled(job_id):
+    now = time.time()
     with _CANCELLED_LOCK:
-        _CANCELLED_JOBS.add(str(job_id))
+        stale = [k for k, ts in _CANCELLED_JOBS.items() if (now - ts) > 3600]
+        for k in stale:
+            _CANCELLED_JOBS.pop(k, None)
+        _CANCELLED_JOBS[str(job_id)] = now
 
 def is_job_cancelled(job_id):
     with _CANCELLED_LOCK:
@@ -159,7 +208,7 @@ def is_job_cancelled(job_id):
 
 def clear_job_cancelled(job_id):
     with _CANCELLED_LOCK:
-        _CANCELLED_JOBS.discard(str(job_id))
+        _CANCELLED_JOBS.pop(str(job_id), None)
 
 
 def format_caption(title, file_path=None, max_len=140, is_audio_fallback=False, is_explicit_audio=False):
@@ -337,7 +386,7 @@ def extract_urls(text):
 def extract_threads_media(url, dest_dir=None):
     """
     Direct scraper for Meta Threads (threads.net and threads.com) posts.
-    Fetches full post text, high-res photos, and/or MP4 videos via SSR OpenGraph tags.
+    Fetches full post text, high-res photos/carousels, and/or deduplicated HD MP4 videos via SSR.
     """
     target_dir = dest_dir or DOWNLOADS_DIR
     try:
@@ -364,37 +413,80 @@ def extract_threads_media(url, dest_dir=None):
             caption = html.unescape(desc_match.group(1)).strip()
 
         video_urls = []
-        # 1. Parse video_versions from JSON script tags
+        image_urls = []
+        seen_media_keys = set()
+
+        # 1. Parse JSON script tags (handles single videos and multi-item carousels without duplicating resolutions)
         scripts = re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', text)
         for s in scripts:
+            # Carousel / image_versions2 / video_versions blocks
             for m in re.finditer(r'"video_versions"\s*:\s*(\[[^\]]+\])', s):
                 try:
                     v_arr = json.loads(m.group(1))
-                    for v in v_arr:
-                        vu = v.get("url")
-                        if vu and vu not in video_urls and not vu.endswith("/i8Ek3A1myhR.mp4") and "rsrc.php" not in vu:
-                            video_urls.append(vu)
+                    candidates = [
+                        v for v in v_arr
+                        if isinstance(v, dict) and v.get("url")
+                        and not v["url"].endswith("/i8Ek3A1myhR.mp4")
+                        and "rsrc.php" not in v["url"]
+                    ]
+                    if candidates:
+                        # Pick ONE highest-resolution stream per video_versions block
+                        candidates.sort(key=lambda v: ((v.get("width") or 0) * (v.get("height") or 0), v.get("type") or 0), reverse=True)
+                        best_v = candidates[0]["url"]
+                        v_key = best_v.split("?", 1)[0].rsplit("/", 1)[-1]
+                        if v_key not in seen_media_keys:
+                            seen_media_keys.add(v_key)
+                            video_urls.append(best_v)
                 except Exception:
                     pass
 
-        # 2. OpenGraph og:video tags
-        for vm in re.finditer(r"<meta[^>]+(?:property|name)=[\"']og:video(?::secure_url)?[\"'][^>]+content=[\"']([^\"']+)[\"']", text, re.I):
-            vu = html.unescape(vm.group(1))
-            if vu and vu not in video_urls and "rsrc.php" not in vu:
-                video_urls.append(vu)
+            for m in re.finditer(r'"image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*(\[[^\]]+\])', s):
+                try:
+                    c_arr = json.loads(m.group(1))
+                    valid_c = [
+                        c for c in c_arr
+                        if isinstance(c, dict) and c.get("url")
+                        and "s150x150" not in c["url"] and "profile_pic" not in c["url"]
+                    ]
+                    if valid_c:
+                        valid_c.sort(key=lambda c: (c.get("width") or 0) * (c.get("height") or 0), reverse=True)
+                        best_img = valid_c[0]["url"]
+                        i_key = best_img.split("?", 1)[0].rsplit("/", 1)[-1]
+                        if i_key not in seen_media_keys:
+                            seen_media_keys.add(i_key)
+                            image_urls.append(best_img)
+                except Exception:
+                    pass
+
+        # 2. OpenGraph og:video tags fallback
+        if not video_urls:
+            for vm in re.finditer(r"<meta[^>]+(?:property|name)=[\"']og:video(?::secure_url)?[\"'][^>]+content=[\"']([^\"']+)[\"']", text, re.I):
+                vu = html.unescape(vm.group(1))
+                if vu and "rsrc.php" not in vu:
+                    v_key = vu.split("?", 1)[0].rsplit("/", 1)[-1]
+                    if v_key not in seen_media_keys:
+                        seen_media_keys.add(v_key)
+                        video_urls.append(vu)
 
         # 3. Regex fallback for direct MP4 URLs
         if not video_urls:
             for mp4 in re.findall(r'https:[^\"\'\s<>]+?\.mp4[^\"\'\s<>]*', text):
                 clean_mp4 = mp4.replace("\\u0026", "&").replace("\\/", "/")
-                if "rsrc.php" not in clean_mp4 and "static.cdninstagram.com" not in clean_mp4 and clean_mp4 not in video_urls:
-                    video_urls.append(clean_mp4)
+                if "rsrc.php" not in clean_mp4 and "static.cdninstagram.com" not in clean_mp4:
+                    v_key = clean_mp4.split("?", 1)[0].rsplit("/", 1)[-1]
+                    if v_key not in seen_media_keys:
+                        seen_media_keys.add(v_key)
+                        video_urls.append(clean_mp4)
+                        break
 
-        image_urls = []
-        for im in re.finditer(r"<meta[^>]+(?:property|name)=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", text, re.I):
-            iu = html.unescape(im.group(1))
-            if iu and iu not in image_urls and not iu.endswith(("/logo.png", "/favicon.ico")):
-                image_urls.append(iu)
+        if not image_urls:
+            for im in re.finditer(r"<meta[^>]+(?:property|name)=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", text, re.I):
+                iu = html.unescape(im.group(1))
+                if iu and not iu.endswith(("/logo.png", "/favicon.ico")):
+                    i_key = iu.split("?", 1)[0].rsplit("/", 1)[-1]
+                    if i_key not in seen_media_keys:
+                        seen_media_keys.add(i_key)
+                        image_urls.append(iu)
 
         if not video_urls and not image_urls and not caption:
             return None
@@ -412,13 +504,13 @@ def extract_threads_media(url, dest_dir=None):
             "Accept": "*/*",
         }
 
-        # Deliver video(s) when available; only fallback to static preview images if no video exists
         if video_urls:
-            for idx, v_url in enumerate(video_urls[:4]):
+            for idx, v_url in enumerate(video_urls[:10]):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_v{idx}.mp4")
                 if _download_binary(v_url, out_file, min_size=5000, headers=dl_headers):
                     results.append((out_file, short_cap, False))
-        else:
+        # Only deliver static images if no video was extracted (or for mixed carousels without matching cover thumbs)
+        if not any(r[0] != "text_only" for r in results):
             for idx, img_url in enumerate(image_urls[:10]):
                 out_file = os.path.join(target_dir, f"threads_{int(time.time()*1000)}_{idx}.jpg")
                 if _download_binary(img_url, out_file, min_size=1000, headers=dl_headers):
@@ -429,50 +521,203 @@ def extract_threads_media(url, dest_dir=None):
         print(f"⚠️ Threads media extraction failed: {e}")
         return None
 
+
+def _detect_image_ext(content: bytes, content_type: str = "", url: str = "") -> str:
+    if content.startswith(b"GIF87a") or content.startswith(b"GIF89a"):
+        return ".gif"
+    if content.startswith(b"\x89PNG"):
+        return ".png"
+    if content.startswith(b"RIFF") and b"WEBP" in content[:16]:
+        return ".webp"
+    if content.startswith(b"\xff\xd8\xff") or "jpeg" in content_type or ".jpg" in url.lower():
+        return ".jpg"
+    if "webp" in content_type or ".webp" in url.lower():
+        return ".webp"
+    if "png" in content_type or ".png" in url.lower():
+        return ".png"
+    return ".jpg"
+
+
+def _walk_pinterest_pin_obj(obj, target_pin_id=None):
+    """Finds the target Pin dictionary inside __PWS_DATA__ or Redux JSON."""
+    if isinstance(obj, dict):
+        if target_pin_id and str(obj.get("id", "")) == str(target_pin_id) and (
+            "images" in obj or "videos" in obj or "story_pin_data" in obj or "carousel_data" in obj
+        ):
+            return obj
+        for v in obj.values():
+            found = _walk_pinterest_pin_obj(v, target_pin_id)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _walk_pinterest_pin_obj(item, target_pin_id)
+            if found:
+                return found
+    return None
+
+
 def extract_pinterest_media(url, dest_dir=None):
-    """Direct HD video & original image scraper for Pinterest pins."""
+    """
+    Universal HD scraper for Pinterest pins:
+    - Direct i.pinimg.com / v1.pinimg.com media URLs
+    - Multi-slide Idea / Carousel Pins (__PWS_DATA__ / story_pin_data / carousel_data)
+    - Videos (MP4), Animated GIFs, and Original HD Images (JPG/PNG/WEBP)
+    - Pin title & description text
+    """
     target_dir = dest_dir or DOWNLOADS_DIR
     try:
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
-        resp = get_auth_session().get(url, headers=headers, allow_redirects=True, timeout=12)
+        session = get_auth_session()
+        u_lower = url.lower()
+
+        # 0. Direct pinimg CDN URL (image / gif / mp4)
+        if "i.pinimg.com" in u_lower or "v1.pinimg.com" in u_lower:
+            os.makedirs(target_dir, exist_ok=True)
+            if ".mp4" in u_lower:
+                out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}.mp4")
+                if _download_binary(url, out_path, min_size=1000, headers=headers):
+                    return [(out_path, "Pinterest Video", False)]
+            else:
+                hd_url = re.sub(r'/(?:736x|564x|474x|236x)/', '/originals/', url)
+                r = session.get(hd_url, headers=headers, timeout=20)
+                if r.status_code != 200 or len(r.content) < 500:
+                    r = session.get(url, headers=headers, timeout=20)
+                if r.status_code == 200 and len(r.content) >= 500:
+                    ext = _detect_image_ext(r.content, r.headers.get("content-type", "").lower(), r.url)
+                    out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}{ext}")
+                    with open(out_path, "wb") as f:
+                        f.write(r.content)
+                    return [(out_path, "Pinterest Media", False)]
+            return None
+
+        resp = session.get(url, headers=headers, allow_redirects=True, timeout=15)
+        final_url = resp.url or url
         html_text = resp.text
 
-        title_match = re.search(r'<title>(.*?)</title>', html_text, re.IGNORECASE)
-        title = title_match.group(1).replace(" | Pinterest", "").replace(" - Pinterest", "").strip() if title_match else "Pinterest Media"
+        pin_id_m = re.search(r'/pin/(\d+)', final_url)
+        target_pin_id = pin_id_m.group(1) if pin_id_m else None
 
-        # 1. Search for direct pre-muxed MP4 video URLs
-        vid_matches = re.findall(r'https://v1\.pinimg\.com/videos/[^\s"\'<>]+\.mp4', html_text) + re.findall(r'https://[^\s"\'<>]+\.pinimg\.com/[^\s"\'<>]+\.mp4', html_text)
-        if vid_matches:
-            sorted_vids = sorted(list(set(vid_matches)), key=lambda v: (1 if '720w' in v else (2 if '1080w' in v else 0)), reverse=True)
-            best_vid = sorted_vids[0]
-            vid_resp = get_auth_session().get(best_vid, stream=True, headers=headers, timeout=25)
-            if vid_resp.status_code == 200:
-                os.makedirs(target_dir, exist_ok=True)
-                out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}.mp4")
-                with open(out_path, "wb") as f:
-                    for chunk in vid_resp.iter_content(chunk_size=65536):
-                        f.write(chunk)
-                return [(out_path, title, False)]
+        title_match = re.search(r'<title>(.*?)</title>', html_text, re.IGNORECASE | re.DOTALL)
+        title = html.unescape(title_match.group(1)).replace(" | Pinterest", "").replace(" - Pinterest", "").strip() if title_match else "Pinterest Media"
+        description = ""
 
-        # 2. Search for original HD image
-        img_matches = re.findall(r'https://i\.pinimg\.com/(?:originals|736x|564x)/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp)', html_text)
-        if img_matches:
-            best_img_url = img_matches[0]
-            hd_url = re.sub(r'/(?:736x|564x)/', '/originals/', best_img_url)
-            img_resp = get_auth_session().get(hd_url, headers=headers, timeout=15)
-            if img_resp.status_code != 200:
-                img_resp = get_auth_session().get(best_img_url, headers=headers, timeout=15)
+        video_urls = []
+        image_urls = []
+        has_hls_only = False
 
-            if img_resp.status_code == 200 and len(img_resp.content) > 0:
-                os.makedirs(target_dir, exist_ok=True)
-                ext = ".jpg" if "jpeg" in img_resp.headers.get("content-type", "") or ".jpg" in hd_url else ".png"
-                out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}{ext}")
-                with open(out_path, "wb") as f:
-                    f.write(img_resp.content)
-                return [(out_path, title, False)]
+        # 1. Structured JSON extraction (__PWS_DATA__ / Pin object)
+        pws_match = re.search(r'<script[^>]*id="__PWS_DATA__"[^>]*>(.*?)</script>', html_text, re.DOTALL)
+        if pws_match:
+            try:
+                pws_data = json.loads(pws_match.group(1))
+                pin_obj = _walk_pinterest_pin_obj(pws_data, target_pin_id)
+                if pin_obj:
+                    title = (pin_obj.get("grid_title") or pin_obj.get("title") or title).strip()
+                    description = (pin_obj.get("description") or "").strip()
+
+                    def _collect_video_dict(v_dict):
+                        nonlocal has_hls_only
+                        if not isinstance(v_dict, dict):
+                            return
+                        v_list = v_dict.get("video_list") or v_dict
+                        mp4_cands = []
+                        for _, info in (v_list.items() if isinstance(v_list, dict) else []):
+                            if isinstance(info, dict) and info.get("url"):
+                                vu = info["url"]
+                                if ".mp4" in vu:
+                                    mp4_cands.append(((info.get("width") or 0) * (info.get("height") or 0), vu))
+                                elif ".m3u8" in vu:
+                                    has_hls_only = True
+                        if mp4_cands:
+                            mp4_cands.sort(reverse=True)
+                            if mp4_cands[0][1] not in video_urls:
+                                video_urls.append(mp4_cands[0][1])
+
+                    def _collect_image_dict(i_dict):
+                        if not isinstance(i_dict, dict):
+                            return
+                        for key in ("orig", "1200x", "736x", "564x"):
+                            node = i_dict.get(key)
+                            if isinstance(node, dict) and node.get("url"):
+                                if node["url"] not in image_urls:
+                                    image_urls.append(node["url"])
+                                return
+
+                    if pin_obj.get("videos"):
+                        _collect_video_dict(pin_obj["videos"])
+
+                    story = pin_obj.get("story_pin_data") or {}
+                    for page in story.get("pages") or []:
+                        for block in page.get("blocks") or []:
+                            if block.get("video"):
+                                _collect_video_dict(block["video"])
+                            elif block.get("image"):
+                                _collect_image_dict(block["image"])
+
+                    carousel = pin_obj.get("carousel_data") or {}
+                    for slot in carousel.get("carousel_slots") or []:
+                        if slot.get("images"):
+                            _collect_image_dict(slot["images"])
+
+                    if not video_urls and not image_urls and pin_obj.get("images"):
+                        _collect_image_dict(pin_obj["images"])
+            except Exception:
+                pass
+
+        # If pin only exposes HLS (.m3u8) and no direct MP4/carousel images, let yt-dlp handle HLS
+        if has_hls_only and not video_urls and not image_urls:
+            return None
+
+        # 2. Regex fallback for direct MP4 video URLs
+        if not video_urls and not image_urls:
+            vid_matches = re.findall(r'https://v1\.pinimg\.com/videos/[^\s"\'<>]+\.mp4', html_text) + re.findall(r'https://[^\s"\'<>]+\.pinimg\.com/[^\s"\'<>]+\.mp4', html_text)
+            if vid_matches:
+                sorted_vids = sorted(list(set(vid_matches)), key=lambda v: (1 if '720w' in v else (2 if '1080w' in v else 0)), reverse=True)
+                video_urls.append(sorted_vids[0])
+            elif ".m3u8" in html_text:
+                return None
+
+        # 3. Regex fallback for original HD image / GIF
+        if not video_urls and not image_urls:
+            img_matches = re.findall(r'https://i\.pinimg\.com/(?:originals|736x|564x)/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp|gif)', html_text, re.IGNORECASE)
+            if img_matches:
+                image_urls.append(img_matches[0])
+
+        if not video_urls and not image_urls:
+            return None
+
+        os.makedirs(target_dir, exist_ok=True)
+        files = []
+        full_caption = description or title
+        if full_caption and len(full_caption) > 140 and full_caption.lower() not in ("pinterest", "pinterest media"):
+            for chunk in split_telegram_text(full_caption):
+                files.append(("text_only", html.escape(chunk, quote=False), False))
+
+        short_title = (title or full_caption or "Pinterest Media").split("\n")[0][:120]
+
+        for idx, v_url in enumerate(video_urls[:10]):
+            out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}_v{idx}.mp4")
+            if _download_binary(v_url, out_path, min_size=1000, headers=headers):
+                files.append((out_path, short_title, False))
+
+        for idx, img_url in enumerate(image_urls[:10]):
+            hd_url = re.sub(r'/(?:736x|564x)/', '/originals/', img_url)
+            img_resp = session.get(hd_url, headers=headers, timeout=15)
+            if img_resp.status_code != 200 or len(img_resp.content) < 500:
+                img_resp = session.get(img_url, headers=headers, timeout=15)
+            if img_resp.status_code == 200 and len(img_resp.content) >= 500:
+                if img_resp.content.startswith((b"\xff\xd8\xff", b"\x89PNG", b"RIFF", b"GIF87a", b"GIF89a")):
+                    ext = _detect_image_ext(img_resp.content, img_resp.headers.get("content-type", "").lower(), img_resp.url)
+                    out_path = os.path.join(target_dir, f"pin_{int(time.time()*1000)}_{idx}{ext}")
+                    with open(out_path, "wb") as f:
+                        f.write(img_resp.content)
+                    files.append((out_path, short_title, False))
+
+        return files if any(f[0] != "text_only" for f in files) else None
 
     except Exception as e:
         print(f"⚠️ Pinterest scraper error: {e}")
@@ -494,7 +739,6 @@ def extract_instagram_media(url, dest_dir=None):
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "nocheckcertificate": True,
         }
         if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
             ydl_opts["cookiefile"] = COOKIES_FILE
@@ -538,13 +782,40 @@ def extract_instagram_media(url, dest_dir=None):
                     if is_video:
                         video_url = None
                         formats = entry.get("formats", [])
-                        video_formats = [
+                        # Strictly prefer muxed formats (video + audio) so carousel videos are never silent
+                        muxed_formats = [
                             f for f in formats
-                            if f.get("vcodec") != "none" and f.get("url")
+                            if f.get("vcodec") not in (None, "none")
+                            and f.get("acodec") not in (None, "none")
+                            and f.get("url")
                         ]
-                        if video_formats:
-                            video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-                            video_url = video_formats[0].get("url")
+                        if muxed_formats:
+                            muxed_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+                            video_url = muxed_formats[0].get("url")
+                        else:
+                            # If only separate video+audio streams exist, try yt-dlp merge for this entry
+                            entry_url = entry.get("webpage_url") or entry.get("original_url")
+                            if len(entries) == 1 and entry_url:
+                                try:
+                                    merge_opts = build_ydl_opts("bv*+ba/b", target_dir)
+                                    merge_opts["noplaylist"] = True
+                                    with yt_dlp.YoutubeDL(merge_opts) as mydl:
+                                        minfo = mydl.extract_info(entry_url, download=True)
+                                        mf = find_file(mydl, minfo)
+                                        if mf and os.path.exists(mf):
+                                            downloaded_media.append((mf, short_title, False))
+                                            continue
+                                except Exception:
+                                    pass
+
+                            video_formats = [
+                                f for f in formats
+                                if f.get("vcodec") not in (None, "none") and f.get("url")
+                            ]
+                            if video_formats:
+                                video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+                                video_url = video_formats[0].get("url")
+
                         if not video_url:
                             video_url = entry.get("url")
 
@@ -567,7 +838,7 @@ def extract_instagram_media(url, dest_dir=None):
                             r = session.get(best_img_url, timeout=20)
                             if r.status_code == 200 and len(r.content) >= 5000:
                                 if r.content.startswith((b"\xff\xd8\xff", b"\x89PNG", b"RIFF")):
-                                    ext = ".jpg" if r.content.startswith(b"\xff\xd8\xff") else (".png" if r.content.startswith(b"\x89PNG") else ".webp")
+                                    ext = _detect_image_ext(r.content, r.headers.get("content-type", "").lower(), r.url)
                                     out_path = os.path.join(target_dir, f"ig_{int(time.time()*1000)}_{i}{ext}")
                                     with open(out_path, "wb") as f:
                                         f.write(r.content)
@@ -585,6 +856,7 @@ def extract_instagram_media(url, dest_dir=None):
         print(f"⚠️ Instagram info extractor error: {e}")
 
     # Stage 2: Fallback to direct web scraper
+    downloaded_media = []
     try:
         clean_url = url.split("?")[0].rstrip("/")
         headers = {
@@ -594,17 +866,22 @@ def extract_instagram_media(url, dest_dir=None):
         r = get_auth_session().get(clean_url + "/", headers=headers, timeout=15)
         text = r.text
 
-        desc_match = re.findall(r"property=[\"\']og:description[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
-        tw_desc = re.findall(r"name=[\"\']twitter:description[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
-        title_match = re.findall(r"property=[\"\']og:title[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
+        def _extract_meta(tag_names):
+            pat_names = "|".join(tag_names)
+            m1 = re.findall(rf"(?:property|name)=[\"\'](?:{pat_names})[\"\'][^>]+content=[\"\']([^\"\']+)[\"\']", text, re.I)
+            m2 = re.findall(rf"content=[\"\']([^\"\']+)[\"\'][^>]+(?:property|name)=[\"\'](?:{pat_names})[\"\']", text, re.I)
+            return m1 + m2
 
-        caption = (desc_match[0] if desc_match else (tw_desc[0] if tw_desc else None))
+        desc_match = _extract_meta(["og:description", "twitter:description"])
+        title_match = _extract_meta(["og:title"])
+
+        caption = desc_match[0] if desc_match else None
         if caption:
             caption = html.unescape(caption).strip()
         short_title = caption.split("\n")[0][:120] if caption else (html.unescape(title_match[0]) if title_match else "Instagram Post")
 
         # Extract videos
-        og_vids = re.findall(r"property=[\"\']og:video(?::secure_url)?[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
+        og_vids = _extract_meta(["og:video", "og:video:secure_url"])
         json_vids = re.findall(r'"video_url"\s*:\s*"([^"]+)"', text)
         video_candidates = []
         for v in og_vids + json_vids:
@@ -613,8 +890,7 @@ def extract_instagram_media(url, dest_dir=None):
                 video_candidates.append(v_clean)
 
         # Extract photos
-        og_imgs = re.findall(r"property=[\"\']og:image[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
-        tw_imgs = re.findall(r"name=[\"\']twitter:image[\"\'] content=[\"\']([^\"\']+)[\"\']", text)
+        og_imgs = _extract_meta(["og:image", "twitter:image"])
         json_imgs = re.findall(r'"display_url"\s*:\s*"([^"]+)"', text)
 
         bad_ig_markers = (
@@ -707,8 +983,8 @@ def normalize_facebook_image_url(raw_url):
         if any(marker in lower for marker in bad_markers):
             return None
 
-        # Reject tiny UI thumbnails when Facebook exposes dimensions in the URL.
-        dim_matches = re.findall(r"(?:p|s)(\d{2,4})x(\d{2,4})", url)
+        # Reject tiny UI thumbnails when Facebook exposes dimensions in URL path/params.
+        dim_matches = re.findall(r"(?:^|[/&_])(?:[a-z]+_)?(?:p|s)(\d{2,4})x(\d{2,4})(?:[/&_?]|$)", url)
         if dim_matches:
             largest_side = max(max(int(w), int(h)) for w, h in dim_matches)
             if largest_side < 180:
@@ -734,6 +1010,35 @@ def _facebook_media_dedupe_key(url):
     if m:
         return m.group(1).lower()
     return url.split("?", 1)[0].split("#", 1)[0]
+
+def _extract_balanced_json_array(text, open_bracket_idx):
+    """Extracts a balanced JSON array body starting right after '[' while ignoring nested ']' inside strings/sub-arrays."""
+    depth = 1
+    in_str = False
+    escape = False
+    n = len(text)
+    limit = min(n, open_bracket_idx + 400000)
+    for idx in range(open_bracket_idx, limit):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[open_bracket_idx:idx]
+    return None
+
 
 def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=None):
     """
@@ -778,11 +1083,9 @@ def extract_facebook_attachment_media(page_text, is_reel=False, target_post_id=N
         if expected_count is None or expected > expected_count:
             expected_count = expected
 
-        # Strictly bound the scan window to the nodes array so we never parse subsequent feed items/ads
-        close_idx = search_scope.find("]", match.end())
-        if close_idx != -1 and close_idx > match.end():
-            chunk = search_scope[match.end(): close_idx]
-        else:
+        # Strictly bound the scan window to the balanced nodes array so nested ']' never truncates albums
+        chunk = _extract_balanced_json_array(search_scope, match.end())
+        if chunk is None:
             chunk = search_scope[match.end(): match.end() + max(expected, 1) * 20000 + 8000]
             next_block = re.search(r'"all_subattachments"\s*:\s*\{', chunk)
             if next_block:
@@ -1251,8 +1554,27 @@ def fetch_facebook_ssr_metadata(url):
         pass
     return None
 
+def _resolve_share_redirect(url):
+    """Resolves /share/, fb.watch, or shortlinks via HEAD with streamed GET fallback."""
+    session = get_auth_session()
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    try:
+        r = session.head(url, headers=headers, allow_redirects=True, timeout=8)
+        if r.url and r.url != url and "/login" not in r.url.lower():
+            return r.url
+    except Exception:
+        pass
+    try:
+        with session.get(url, headers=headers, allow_redirects=True, stream=True, timeout=10) as r:
+            if r.url and r.url != url and "/login" not in r.url.lower():
+                return r.url
+    except Exception:
+        pass
+    return url
+
+
 def extract_facebook_media(url, dest_dir=None):
-    """Direct HD image/video scraper for Facebook photo posts, albums, and mixed carousels."""
+    """Direct HD image/video/text scraper for Facebook posts, albums, and mixed carousels."""
     target_dir = dest_dir or DOWNLOADS_DIR
     try:
         # Resolve target post ID from URL or redirects
@@ -1263,16 +1585,13 @@ def extract_facebook_media(url, dest_dir=None):
             target_post_id = pid_m.group(1)
 
         if ("/share/" in url.lower() or "fb.watch" in url.lower()):
-            try:
-                r = get_auth_session().head(url, allow_redirects=True, timeout=8)
-                if r.url and r.url != url:
-                    url = r.url
-                    pid_m = re.search(r'/(?:posts|videos|photos|reel)/(\d+)', url) or \
-                            re.search(r'(?:story_fbid|fbid)=(\d+)', url)
-                    if pid_m:
-                        target_post_id = pid_m.group(1)
-            except Exception:
-                pass
+            resolved = _resolve_share_redirect(url)
+            if resolved != url:
+                url = resolved
+                pid_m = re.search(r'/(?:posts|videos|photos|reel)/(\d+)', url) or \
+                        re.search(r'(?:story_fbid|fbid)=(\d+)', url)
+                if pid_m:
+                    target_post_id = pid_m.group(1)
 
         u_lower = url.lower()
         is_reel = ("/reel/" in u_lower or "/reels/" in u_lower or "/videos/" in u_lower or "/watch" in u_lower) and not (
@@ -1321,6 +1640,9 @@ def extract_facebook_media(url, dest_dir=None):
                     download_plan.append(("photo", norm))
 
         if not download_plan:
+            # Preserve meaningful text-only Facebook posts instead of failing
+            if caption and len(caption.strip()) >= 15 and caption.strip().lower() not in ("facebook", "log into facebook", "log in", "error", "watch"):
+                return [("text_only", html.escape(chunk, quote=False), False) for chunk in split_telegram_text(caption)]
             return None
 
         os.makedirs(target_dir, exist_ok=True)
@@ -1375,18 +1697,18 @@ def extract_facebook_media(url, dest_dir=None):
             for res in sorted([r for r in dl_results if r], key=lambda x: x[0]):
                 files.append(res[1])
 
-        # Only succeed when at least one real media file was saved (text alone is not enough).
-        if any(f[0] != "text_only" for f in files):
+        # Succeed if at least one real media file was saved, OR meaningful post text was extracted
+        if any(f[0] != "text_only" for f in files) or (caption and len(caption.strip()) >= 15):
             return files
     except Exception as e:
         print(f"⚠️ Facebook photo scraper error: {e}")
     return None
 
 def parse_twitter_status_id(url):
-    """Extract numeric status ID from an X/Twitter URL."""
+    """Extract numeric status ID from an X/Twitter URL (including /i/web/status/<id> and mirror domains)."""
     if not url:
         return None
-    m = re.search(r'(?:twitter\.com|x\.com)/[^/]+/status(?:es)?/(\d+)', url, re.IGNORECASE)
+    m = re.search(r'(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com)/(?:i/(?:web/)?status|[^/]+/status(?:es)?)/(\d+)', url, re.IGNORECASE)
     return m.group(1) if m else None
 
 def split_telegram_text(text, limit=3500):
@@ -1513,8 +1835,6 @@ def _twitter_from_graphql(status_id):
                 note_txt = res.get('note_tweet', {}).get('note_tweet_results', {}).get('result', {}).get('text')
                 if note_txt:
                     txt = note_txt
-                if not tid or not txt: return None
-
                 media = leg.get('extended_entities', {}).get('media', []) or leg.get('entities', {}).get('media', [])
                 photos = [m['media_url_https'] + ':orig' for m in media if m.get('type') == 'photo']
                 videos = []
@@ -1523,6 +1843,9 @@ def _twitter_from_graphql(status_id):
                         mp4s = [v for v in m.get('video_info', {}).get('variants', []) if v.get('content_type') == 'video/mp4']
                         mp4s.sort(key=lambda v: v.get('bitrate', 0), reverse=True)
                         if mp4s: videos.append(mp4s[0]['url'])
+
+                if not tid or (not txt and not photos and not videos):
+                    return None
 
                 return {
                     'id': str(tid),
@@ -1767,18 +2090,28 @@ def _twitter_fetch_thread(status_id):
 
 def extract_twitter_media(url, dest_dir=None):
     """
-    X/Twitter extractor via Native GraphQL + FxTwitter + syndication + Thread unroller.
-    Returns photos and/or videos, plus full unrolled thread text chunks when thread/caption exists.
+    X/Twitter extractor via FxTwitter + Native GraphQL + syndication + Thread unroller.
+    Short-circuits unnecessary API calls when primary source already provides complete data.
     """
     target_dir = dest_dir or DOWNLOADS_DIR
+    if "t.co/" in url.lower():
+        url = _resolve_share_redirect(url)
     status_id = parse_twitter_status_id(url)
     if not status_id:
         return None
 
-    p_gql = _twitter_from_graphql(status_id)
+    # 1. Try FxTwitter/VxTwitter first (fast, reliable, avoids stale GraphQL query IDs)
     p_fx = _twitter_from_fxtwitter(status_id)
-    p_syn = _twitter_from_syndication(status_id)
-    payload = p_gql or p_fx or p_syn
+    p_gql = None
+
+    # 2. Call GraphQL only if FxTwitter failed OR if authenticated Twitter cookies exist (for full thread unrolling)
+    has_tw_auth = any(c.name == "auth_token" for c in get_auth_session().cookies)
+    if not p_fx or has_tw_auth:
+        p_gql = _twitter_from_graphql(status_id)
+
+    payload = p_gql or p_fx
+    if not payload:
+        payload = _twitter_from_syndication(status_id)
     if not payload:
         return None
 
@@ -1857,7 +2190,29 @@ def get_js_runtime_config():
         cfg["node"] = {"path": shutil.which("node")}
     return cfg
 
-def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_id=None):
+def _is_youtube_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "youtube.com" in u or "youtu.be" in u
+
+
+def _youtube_cookie_mode_cascade(url: str):
+    """
+    Returns ordered (use_cookies, extractor_args) attempts.
+    For YouTube: cookie-less default -> cookie-less multi-client (android_vr/ios/web) -> cookies.txt fallback.
+    For other platforms: cookies.txt enabled by default.
+    """
+    if _is_youtube_url(url):
+        attempts = [
+            (False, None),
+            (False, {"youtube": {"player_client": ["android_vr", "ios", "web"]}}),
+        ]
+        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+            attempts.append((True, None))
+        return attempts
+    return [(True, None)]
+
+
+def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_id=None, use_cookies=True, extractor_args=None, audio_extract_mp3=False):
     target_dir = job_dir or DOWNLOADS_DIR
     opts = {
         "quiet": True,
@@ -1878,13 +2233,20 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
         "buffersize": 1024 * 64,
-        "nocheckcertificate": True,
         "remote_components": ["ejs:github"],
         "js_runtimes": get_js_runtime_config(),
     }
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
+    if audio_extract_mp3 and shutil.which("ffmpeg"):
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
     if is_playlist:
         opts["playlist_items"] = "1-15"
-    if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+    if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
         opts["cookiefile"] = COOKIES_FILE
 
     if progress_cb:
@@ -1936,177 +2298,415 @@ def probe_playlist_info(url):
     is_playlist_url = ("/playlist" in u_lower or "list=pl" in u_lower or "list=ol" in u_lower or "list=uu" in u_lower or "/sets/" in u_lower)
     if not is_playlist_url:
         return None
-    try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-            "socket_timeout": 8,
-            "remote_components": ["ejs:github"],
-            "js_runtimes": get_js_runtime_config(),
-        }
-        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-            opts["cookiefile"] = COOKIES_FILE
+    for use_cookies, ext_args in _youtube_cookie_mode_cascade(u_clean):
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "skip_download": True,
+                "socket_timeout": 8,
+                "remote_components": ["ejs:github"],
+                "js_runtimes": get_js_runtime_config(),
+            }
+            if ext_args:
+                opts["extractor_args"] = ext_args
+            if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+                opts["cookiefile"] = COOKIES_FILE
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(u_clean, download=False)
-            if info and (info.get("_type") == "playlist" or info.get("entries")):
-                entries = info.get("entries") or []
-                valid_entries = [e for e in entries if e]
-                title = str(info.get("title") or "YouTube Playlist")
-                return {
-                    "is_playlist": True,
-                    "title": title[:80],
-                    "item_count": min(len(valid_entries), 20),
-                    "total_count": len(valid_entries)
-                }
-    except Exception:
-        pass
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(u_clean, download=False)
+                if info and (info.get("_type") == "playlist" or info.get("entries")):
+                    entries = info.get("entries") or []
+                    valid_entries = [e for e in entries if e]
+                    title = str(info.get("title") or "YouTube Playlist")
+                    return {
+                        "is_playlist": True,
+                        "title": title[:80],
+                        "item_count": min(len(valid_entries), 20),
+                        "total_count": len(valid_entries)
+                    }
+        except Exception:
+            continue
     return None
 
 def extract_playlist_entries(url):
     """Extracts flat list of valid item URLs and title for pipelined playlist execution."""
     u_clean = sanitize_url(url)
-    try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-            "socket_timeout": 10,
-            "remote_components": ["ejs:github"],
-            "js_runtimes": get_js_runtime_config(),
-        }
-        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-            opts["cookiefile"] = COOKIES_FILE
+    last_err = None
+    for use_cookies, ext_args in _youtube_cookie_mode_cascade(u_clean):
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "skip_download": True,
+                "socket_timeout": 10,
+                "remote_components": ["ejs:github"],
+                "js_runtimes": get_js_runtime_config(),
+            }
+            if ext_args:
+                opts["extractor_args"] = ext_args
+            if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+                opts["cookiefile"] = COOKIES_FILE
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(u_clean, download=False)
-            if not info:
-                return "YouTube Playlist", []
-            raw_entries = info.get("entries") or []
-            valid_entries = []
-            for e in raw_entries:
-                if not e:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(u_clean, download=False)
+                if not info:
                     continue
-                item_url = e.get("url") or (f"https://www.youtube.com/watch?v={e['id']}" if e.get("id") else None)
-                if item_url and not str(item_url).startswith("http"):
-                    item_url = f"https://www.youtube.com/watch?v={item_url}"
-                if item_url:
-                    valid_entries.append({"url": item_url, "title": e.get("title") or "Video Item"})
-            title = str(info.get("title") or "YouTube Playlist")
-            return title, valid_entries
-    except Exception as e:
-        print(f"⚠️ extract_playlist_entries error: {e}")
-        return "YouTube Playlist", []
+                raw_entries = info.get("entries") or []
+                valid_entries = []
+                for e in raw_entries:
+                    if not e:
+                        continue
+                    item_url = e.get("url") or (f"https://www.youtube.com/watch?v={e['id']}" if e.get("id") else None)
+                    if item_url and not str(item_url).startswith("http"):
+                        item_url = f"https://www.youtube.com/watch?v={item_url}"
+                    if item_url:
+                        valid_entries.append({"url": item_url, "title": e.get("title") or "Video Item"})
+                title = str(info.get("title") or "YouTube Playlist")
+                return title, valid_entries
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err:
+        print(f"⚠️ extract_playlist_entries error: {last_err}")
+    return "YouTube Playlist", []
 
 
 def probe_media_info(url):
     """
-    Quickly probes remote media metadata in < 1 second.
-    Accurately computes size using bitrates and duration.
+    Quickly probes remote media metadata for long/video URLs while skipping
+    non-video / custom-scraped social links to eliminate wasted double yt-dlp runs.
     """
     u_clean = sanitize_url(url)
-
     u_lower = u_clean.lower()
-    if "instagram.com/p/" in u_lower or "pinterest." in u_lower:
+
+    # Skip double yt-dlp probe for direct-scraped / short-form platforms
+    skip_markers = (
+        "instagram.com/p/", "instagram.com/share/",
+        "pinterest.", "pin.it", "pinimg.com",
+        "threads.net", "threads.com",
+        "twitter.com", "x.com", "t.co/",
+        "youtube.com/shorts/", "youtube.com/post/",
+        "facebook.com/share/p/", "facebook.com/posts/", "facebook.com/photos/", "facebook.com/photo",
+    )
+    if any(m in u_lower for m in skip_markers):
+        return None
+    if re.search(r"\.(?:jpg|jpeg|png|webp|gif|mp3|m4a|wav|ogg)(?:\?|$)", u_lower):
+        return None
+
+    for use_cookies, ext_args in _youtube_cookie_mode_cascade(u_clean):
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+                "extract_flat": "in_playlist",
+                "socket_timeout": 8,
+                "remote_components": ["ejs:github"],
+                "js_runtimes": get_js_runtime_config(),
+            }
+            if ext_args:
+                opts["extractor_args"] = ext_args
+            if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+                opts["cookiefile"] = COOKIES_FILE
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(u_clean, download=False)
+                if not info:
+                    continue
+
+                title = str(info.get("title") or "Video Media")
+                duration = info.get("duration") or 0
+
+                formats = info.get("formats") or []
+                filesize = 0
+
+                # Size estimation targeting H.264 (avc1) up to 1080p landscape OR 1080x1920 portrait
+                if formats:
+                    v_fmts = [f for f in formats if f.get("vcodec") != "none" and (f.get("height") or f.get("width"))]
+
+                    avc_fhd = [
+                        f for f in v_fmts
+                        if "avc" in (f.get("vcodec") or "").lower()
+                        and (f.get("height") or 0) <= 1920
+                        and (f.get("width") or 0) <= 1920
+                        and min(f.get("height") or 0, f.get("width") or 0) <= 1080
+                    ]
+                    if avc_fhd:
+                        best_v = max(avc_fhd, key=lambda f: (
+                            min(f.get("height") or 0, f.get("width") or 0),
+                            f.get("filesize") or f.get("filesize_approx") or 0,
+                            f.get("tbr") or 0))
+                    elif v_fmts:
+                        fhd_v = [
+                            f for f in v_fmts
+                            if (f.get("height") or 0) <= 1920 and (f.get("width") or 0) <= 1920
+                        ]
+                        pool = fhd_v if fhd_v else v_fmts
+                        best_v = max(pool, key=lambda f: (
+                            min(f.get("height") or 0, f.get("width") or 0),
+                            f.get("filesize") or f.get("filesize_approx") or 0,
+                            f.get("tbr") or 0))
+                    else:
+                        best_v = {}
+
+                    a_fmts = [f for f in formats if f.get("acodec") != "none"]
+                    aac_a = [f for f in a_fmts if "mp4a" in (f.get("acodec") or "").lower()]
+                    best_a = max(aac_a, key=lambda f: f.get("abr") or f.get("tbr") or 0) if aac_a else (
+                        max(a_fmts, key=lambda f: f.get("abr") or f.get("tbr") or 0) if a_fmts else {})
+
+                    v_size = best_v.get("filesize") or best_v.get("filesize_approx")
+                    a_size = best_a.get("filesize") or best_a.get("filesize_approx")
+
+                    if not v_size and duration > 0 and (best_v.get("tbr") or best_v.get("vbr")):
+                        v_size = int(((best_v.get("tbr") or best_v.get("vbr")) * 1000 / 8) * duration)
+                    if not a_size and duration > 0 and (best_a.get("tbr") or best_a.get("abr")):
+                        a_size = int(((best_a.get("tbr") or best_a.get("abr")) * 1000 / 8) * duration)
+
+                    if v_size and a_size:
+                        filesize = v_size + a_size
+                    elif v_size:
+                        filesize = v_size
+                    elif a_size:
+                        filesize = a_size
+                    elif info.get("filesize") or info.get("filesize_approx"):
+                        filesize = info.get("filesize") or info.get("filesize_approx")
+                else:
+                    filesize = info.get("filesize") or info.get("filesize_approx") or 0
+
+                best_mb = int(filesize / (1024 * 1024)) if filesize else 0
+                is_large = bool(best_mb > 50 or (duration and duration > 360))
+
+                dur_str = ""
+                if duration and isinstance(duration, (int, float)) and duration > 0:
+                    m = int(duration // 60)
+                    s = int(duration % 60)
+                    dur_str = f"{m}:{s:02d}"
+
+                return {
+                    "title": title[:80],
+                    "duration_str": dur_str,
+                    "best_mb": best_mb,
+                    "is_large": is_large,
+                }
+        except Exception:
+            continue
+    return None
+
+
+def _extract_audio_with_ffmpeg(media_path, out_mp3_path):
+    """Converts a local video/audio file to MP3 using ffmpeg."""
+    if not media_path or not os.path.exists(media_path) or not shutil.which("ffmpeg"):
         return None
     try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "extract_flat": "in_playlist",
-            "socket_timeout": 8,
-            "remote_components": ["ejs:github"],
-            "js_runtimes": get_js_runtime_config(),
-        }
-        if os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-            opts["cookiefile"] = COOKIES_FILE
+        import subprocess
+        cmd = ["ffmpeg", "-y", "-i", str(media_path), "-vn", "-ab", "192k", str(out_mp3_path)]
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        if res.returncode == 0 and os.path.exists(out_mp3_path) and os.path.getsize(out_mp3_path) > 1000:
+            return out_mp3_path
+    except Exception:
+        pass
+    return None
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(u_clean, download=False)
-            if not info:
+
+def extract_youtube_community_post(url, dest_dir=None):
+    """Extracts text and attached images from YouTube Community Posts (/post/...)."""
+    target_dir = dest_dir or DOWNLOADS_DIR
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        session = get_auth_session()
+        resp = session.get(url, headers=headers, allow_redirects=True, timeout=15)
+        if resp.status_code != 200:
+            return None
+        html_text = resp.text
+
+        m_data = re.search(r'var ytInitialData\s*=\s*(\{.*?\});\s*</script>', html_text, re.DOTALL)
+        post_text = ""
+        img_urls = []
+        if m_data:
+            try:
+                raw_json = m_data.group(1)
+                # Collect post text runs inside backstagePostRenderer
+                for pm in re.finditer(r'"backstagePostRenderer"\s*:\s*\{', raw_json):
+                    snippet = raw_json[pm.start(): pm.start() + 30000]
+                    runs = re.findall(r'"text"\s*:\s*"((?:\\.|[^"\\])*)"', snippet[:8000])
+                    if runs:
+                        joined = "".join(json.loads(f'"{r}"') for r in runs if r)
+                        if len(joined) > len(post_text):
+                            post_text = joined.strip()
+                    for im in re.findall(r'"url"\s*:\s*"(https://yt3\.[^"]+)"', snippet):
+                        if "s48-" not in im and "s88-" not in im and im not in img_urls:
+                            img_urls.append(im)
+            except Exception:
+                pass
+
+        if not post_text:
+            og_desc = re.search(r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', html_text, re.I)
+            if og_desc:
+                post_text = html.unescape(og_desc.group(1)).strip()
+
+        results = []
+        if post_text:
+            for chunk in split_telegram_text(post_text):
+                results.append(("text_only", html.escape(chunk, quote=False), False))
+
+        if img_urls:
+            os.makedirs(target_dir, exist_ok=True)
+            short_title = post_text.split("\n")[0][:120] if post_text else "YouTube Community Post"
+            for idx, iu in enumerate(img_urls[:10]):
+                r = session.get(iu, headers=headers, timeout=15)
+                if r.status_code == 200 and len(r.content) >= 2000:
+                    ext = _detect_image_ext(r.content, r.headers.get("content-type", "").lower(), iu)
+                    out_path = os.path.join(target_dir, f"yt_post_{int(time.time()*1000)}_{idx}{ext}")
+                    with open(out_path, "wb") as f:
+                        f.write(r.content)
+                    results.append((out_path, short_title, False))
+
+        return results if results else None
+    except Exception as e:
+        print(f"⚠️ YouTube community post extractor error: {e}")
+        return None
+
+
+def extract_reddit_media(url, dest_dir=None):
+    """Extracts Reddit photos, galleries, videos, and text posts via Reddit's .json API."""
+    target_dir = dest_dir or DOWNLOADS_DIR
+    try:
+        session = get_auth_session()
+        headers = {"User-Agent": "EternalAutomationBot/2.0 (Media Downloader)"}
+        if "redd.it" in url.lower() and "/comments/" not in url.lower():
+            url = _resolve_share_redirect(url)
+
+        clean_url = url.split("?")[0].rstrip("/")
+        if "i.redd.it" in clean_url.lower():
+            os.makedirs(target_dir, exist_ok=True)
+            r = session.get(url, headers=headers, timeout=20)
+            if r.status_code == 200 and len(r.content) >= 500:
+                ext = _detect_image_ext(r.content, r.headers.get("content-type", "").lower(), url)
+                out_path = os.path.join(target_dir, f"reddit_{int(time.time()*1000)}{ext}")
+                with open(out_path, "wb") as f:
+                    f.write(r.content)
+                return [(out_path, "Reddit Image", False)]
+            return None
+
+        json_url = clean_url + ".json"
+        r = session.get(json_url, headers=headers, timeout=15)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if not isinstance(data, list) or not data:
+            return None
+        post = data[0].get("data", {}).get("children", [{}])[0].get("data", {})
+        if not post:
+            return None
+
+        title = (post.get("title") or "Reddit Post").strip()
+        selftext = (post.get("selftext") or "").strip()
+        full_text = f"{title}\n\n{selftext}".strip() if selftext else title
+        short_cap = title[:120]
+
+        results = []
+        if selftext or len(title) > 140:
+            for chunk in split_telegram_text(full_text):
+                results.append(("text_only", html.escape(chunk, quote=False), False))
+
+        os.makedirs(target_dir, exist_ok=True)
+
+        # Gallery posts
+        if post.get("is_gallery") and isinstance(post.get("media_metadata"), dict):
+            gallery_items = (post.get("gallery_data") or {}).get("items") or []
+            ordered_ids = [it.get("media_id") for it in gallery_items if it.get("media_id")]
+            if not ordered_ids:
+                ordered_ids = list(post["media_metadata"].keys())
+            for idx, mid in enumerate(ordered_ids[:10]):
+                meta = post["media_metadata"].get(mid) or {}
+                src = (meta.get("s") or {})
+                img_u = html.unescape(src.get("u") or src.get("gif") or "")
+                if img_u.startswith("http"):
+                    ir = session.get(img_u, headers=headers, timeout=20)
+                    if ir.status_code == 200 and len(ir.content) >= 500:
+                        ext = _detect_image_ext(ir.content, ir.headers.get("content-type", "").lower(), img_u)
+                        out_path = os.path.join(target_dir, f"reddit_{int(time.time()*1000)}_{idx}{ext}")
+                        with open(out_path, "wb") as f:
+                            f.write(ir.content)
+                        results.append((out_path, short_cap, False))
+            if results:
+                return results
+
+        # Single image post
+        dest_u = post.get("url_overridden_by_dest") or post.get("url") or ""
+        if any(ext in dest_u.lower() for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")) or "i.redd.it" in dest_u.lower():
+            ir = session.get(dest_u, headers=headers, timeout=20)
+            if ir.status_code == 200 and len(ir.content) >= 500:
+                ext = _detect_image_ext(ir.content, ir.headers.get("content-type", "").lower(), dest_u)
+                out_path = os.path.join(target_dir, f"reddit_{int(time.time()*1000)}{ext}")
+                with open(out_path, "wb") as f:
+                    f.write(ir.content)
+                results.append((out_path, short_cap, False))
+                return results
+
+        return results if results else None
+    except Exception as e:
+        print(f"⚠️ Reddit extractor error: {e}")
+        return None
+
+
+def extract_direct_media(url, dest_dir=None, max_bytes=None):
+    """Fallback downloader for direct image/audio/video URLs."""
+    target_dir = dest_dir or DOWNLOADS_DIR
+    limit = max_bytes or MAX_TELEGRAM_SIZE_BYTES
+    try:
+        session = get_auth_session()
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        with session.get(url, headers=headers, stream=True, allow_redirects=True, timeout=25) as r:
+            if r.status_code != 200:
+                return None
+            ctype = (r.headers.get("content-type") or "").lower()
+            if not any(t in ctype for t in ("image/", "video/", "audio/")):
+                return None
+            clen = int(r.headers.get("content-length") or 0)
+            if clen and clen > limit:
                 return None
 
-            title = str(info.get("title") or "Video Media")
-            duration = info.get("duration") or 0
+            os.makedirs(target_dir, exist_ok=True)
+            ext = ".bin"
+            if "image/gif" in ctype:
+                ext = ".gif"
+            elif "image/png" in ctype:
+                ext = ".png"
+            elif "image/webp" in ctype:
+                ext = ".webp"
+            elif "image/" in ctype:
+                ext = ".jpg"
+            elif "audio/mpeg" in ctype or ".mp3" in url.lower():
+                ext = ".mp3"
+            elif "audio/" in ctype:
+                ext = ".m4a"
+            elif "video/" in ctype:
+                ext = ".mp4"
 
-            formats = info.get("formats") or []
-            filesize = 0
-
-            # Size estimation targeting H.264 (avc1) ≤1080p — the exact codec
-            # that merges natively into MP4 and streams inside Telegram's player.
-            # VP9/AV1 streams are larger but can't play inline in Telegram.
-            if formats:
-                v_fmts = [f for f in formats if f.get("vcodec") != "none" and (f.get("height") or f.get("width"))]
-
-                # Priority 1: H.264 (avc1) ≤1080p — native MP4/Telegram codec
-                avc_fhd = [f for f in v_fmts
-                           if "avc" in (f.get("vcodec") or "").lower()
-                           and (f.get("height") or 0) <= 1080]
-                if avc_fhd:
-                    best_v = max(avc_fhd, key=lambda f: (
-                        f.get("height") or 0,
-                        f.get("filesize") or f.get("filesize_approx") or 0,
-                        f.get("tbr") or 0))
-                # Fallback: any codec ≤1080p (rare, non-YouTube sources)
-                elif v_fmts:
-                    fhd_v = [f for f in v_fmts if (f.get("height") or 0) <= 1080]
-                    pool = fhd_v if fhd_v else v_fmts
-                    best_v = max(pool, key=lambda f: (
-                        f.get("height") or 0,
-                        f.get("filesize") or f.get("filesize_approx") or 0,
-                        f.get("tbr") or 0))
-                else:
-                    best_v = {}
-
-                # Audio: prefer AAC (mp4a) for native MP4 muxing
-                a_fmts = [f for f in formats if f.get("acodec") != "none"]
-                aac_a = [f for f in a_fmts if "mp4a" in (f.get("acodec") or "").lower()]
-                best_a = max(aac_a, key=lambda f: f.get("abr") or f.get("tbr") or 0) if aac_a else (
-                    max(a_fmts, key=lambda f: f.get("abr") or f.get("tbr") or 0) if a_fmts else {})
-
-                v_size = best_v.get("filesize") or best_v.get("filesize_approx")
-                a_size = best_a.get("filesize") or best_a.get("filesize_approx")
-
-                if not v_size and duration > 0 and (best_v.get("tbr") or best_v.get("vbr")):
-                    v_size = int(((best_v.get("tbr") or best_v.get("vbr")) * 1000 / 8) * duration)
-                if not a_size and duration > 0 and (best_a.get("tbr") or best_a.get("abr")):
-                    a_size = int(((best_a.get("tbr") or best_a.get("abr")) * 1000 / 8) * duration)
-
-                if v_size and a_size:
-                    filesize = v_size + a_size
-                elif v_size:
-                    filesize = v_size
-                elif a_size:
-                    filesize = a_size
-                elif info.get("filesize") or info.get("filesize_approx"):
-                    filesize = info.get("filesize") or info.get("filesize_approx")
-            else:
-                filesize = info.get("filesize") or info.get("filesize_approx") or 0
-
-            best_mb = int(filesize / (1024 * 1024)) if filesize else 0
-            is_large = bool(best_mb > 50 or (duration and duration > 360))
-
-
-
-
-            dur_str = ""
-            if duration and isinstance(duration, (int, float)) and duration > 0:
-                m = int(duration // 60)
-                s = int(duration % 60)
-                dur_str = f"{m}:{s:02d}"
-
-            return {
-                "title": title[:80],
-                "duration_str": dur_str,
-                "best_mb": best_mb,
-                "is_large": is_large,
-            }
-    except Exception:
+            out_path = os.path.join(target_dir, f"direct_{int(time.time()*1000)}{ext}")
+            downloaded = 0
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        downloaded += len(chunk)
+                        if downloaded > limit:
+                            raise ValueError("Direct media exceeds user quota")
+                        f.write(chunk)
+            if downloaded < 500:
+                os.remove(out_path)
+                return None
+            fname_title = os.path.splitext(os.path.basename(urllib.parse.urlparse(url).path))[0] or "Media"
+            return [(out_path, fname_title[:80], ext in (".mp3", ".m4a"))]
+    except Exception as e:
+        print(f"⚠️ Direct media fallback error: {e}")
         return None
 
 
@@ -2122,48 +2722,38 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
     if force_audio or quality_choice == "audio":
         formats = [("audio", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best")]
     elif quality_choice == "balanced":
-        # Balanced: Compressed / Fast delivery under 49MB (capped at 720p/480p)
+        # Balanced: Compressed / Fast delivery under 49MB (capped at 720p landscape or portrait)
         formats = [
-            ("video", "bestvideo[height<=720][filesize_approx<43M]+bestaudio[filesize_approx<6M]/bestvideo[height<=720]+bestaudio/best[height<=720][filesize<49M]/best[height<=720]/bestvideo[height<=480]+bestaudio/best[height<=480]/best[filesize<49M]/best"),
+            ("video", "bestvideo[height<=1280][width<=1280][filesize_approx<43M]+bestaudio[filesize_approx<6M]/bestvideo[height<=1280][width<=1280]+bestaudio/best[height<=1280][width<=1280][filesize<49M]/best[height<=1280]/bestvideo[height<=854][width<=854]+bestaudio/best[filesize<49M]/best"),
             ("best", "best[filesize<49M]/best"),
         ]
     else:
-        # Default / "best": H.264 (avc1) Full HD 1080p + AAC audio
-        # This is the exact codec combo that:
-        #   1. Merges natively into MP4 without re-encoding
-        #   2. Streams inline in Telegram's in-app video player
-        #   3. Matches the size shown in probe_media_info 1:1
+        # Default / "best": H.264 (avc1) up to 1080p landscape (1920x1080) OR 1080p vertical Shorts (1080x1920) + AAC
         formats = [
-            ("best_video", "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=1080]+ba/bv*[vcodec^=avc][height<=1080]+ba/bestvideo[height<=1080]+bestaudio/best"),
+            ("best_video", "bv*[vcodec^=avc1][height<=1920][width<=1920]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=1920][width<=1920]+ba/bv*[vcodec^=avc][height<=1920][width<=1920]+ba/bestvideo[height<=1920][width<=1920]+bestaudio/best"),
         ]
-
-
-
-
-
 
     last_error = None
     u_lower = url.lower()
-    is_instagram = "instagram.com" in u_lower
-    is_pinterest = "pinterest.com" in u_lower or "pin.it" in u_lower or "pinimg.com" in u_lower
     is_facebook = "facebook.com" in u_lower or "fb.watch" in u_lower
-    is_youtube_playlist = ("list=" in u_lower or "/playlist" in u_lower or "/sets/" in u_lower) and ("youtube.com" in u_lower or "youtu.be" in u_lower)
+    is_instagram = "instagram.com" in u_lower
+    is_twitter = "twitter.com" in u_lower or "x.com" in u_lower or "t.co/" in u_lower
 
-    # Always resolve redirects for Facebook share links (including /share/r/, /share/p/, /share/v/)
-    if is_facebook and ("/share/" in u_lower or "fb.watch" in u_lower):
-        try:
-            r = get_auth_session().head(url, allow_redirects=True, timeout=8)
-            if r.url and r.url != url:
-                url = r.url
-                u_lower = url.lower()
-        except Exception:
-            try:
-                r = requests.head(url, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True, timeout=8)
-                if r.url and r.url != url:
-                    url = r.url
-                    u_lower = url.lower()
-            except Exception:
-                pass
+    # Always resolve redirects for Facebook/Instagram share links and t.co shortlinks before routing
+    if (is_facebook and ("/share/" in u_lower or "fb.watch" in u_lower)) or (is_instagram and "/share/" in u_lower) or "t.co/" in u_lower:
+        resolved = _resolve_share_redirect(url)
+        if resolved and resolved != url:
+            url = resolved
+            u_lower = url.lower()
+
+    is_instagram = "instagram.com" in u_lower
+    is_pinterest = "pinterest." in u_lower or "pin.it" in u_lower or "pinimg.com" in u_lower
+    is_facebook = "facebook.com" in u_lower or "fb.watch" in u_lower
+    is_twitter = "twitter.com" in u_lower or "x.com" in u_lower
+    is_threads = "threads.net" in u_lower or "threads.com" in u_lower
+    is_reddit = "reddit.com" in u_lower or "redd.it" in u_lower
+    is_youtube_post = _is_youtube_url(url) and "/post/" in u_lower
+    is_youtube_playlist = ("list=" in u_lower or "/playlist" in u_lower or "/sets/" in u_lower) and _is_youtube_url(url)
 
     is_facebook_reel = is_facebook and ("/reel/" in u_lower or "/reels/" in u_lower or "/watch" in u_lower or "/videos/" in u_lower or "/video.php" in u_lower)
     is_facebook_photo = is_facebook and not is_facebook_reel and (
@@ -2173,8 +2763,17 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
     is_instagram_photo = is_instagram and not ("/reel/" in u_lower or "/reels/" in u_lower or "/share/r/" in u_lower) and (
         "/p/" in u_lower or "/photo" in u_lower or "/posts/" in u_lower or "/share/p/" in u_lower
     )
-    is_twitter = "twitter.com" in u_lower or "x.com" in u_lower
-    is_threads = "threads.net" in u_lower or "threads.com" in u_lower
+
+    tried_direct_twitter = False
+    tried_direct_ig = False
+    tried_direct_fb = False
+
+    # YouTube Community Posts (/post/...)
+    if is_youtube_post and not force_audio:
+        progress_cb("📝 Fetching YouTube Community post...")
+        yt_post_files = extract_youtube_community_post(url, target_dir)
+        if yt_post_files:
+            return yt_post_files
 
     # High-Speed Direct Scraper for Threads
     if is_threads and not force_audio:
@@ -2192,111 +2791,179 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
 
     # Direct route for Instagram Photo/Carousel posts
     if is_instagram_photo and not force_audio:
+        tried_direct_ig = True
         progress_cb("📸 Fetching Instagram photo(s) & album...")
         ig_files = extract_instagram_media(url, target_dir)
         if ig_files:
             return ig_files
 
-    # X/Twitter: prefer FxTwitter/syndication first (photo+text, video, mixed, text-only).
+    # X/Twitter: prefer FxTwitter/GraphQL/syndication first (photo+text, video, mixed, text-only).
     if is_twitter and not force_audio:
+        tried_direct_twitter = True
         progress_cb("🐦 Fetching Twitter / X post content...")
         x_files = extract_twitter_media(url, target_dir)
         if x_files:
             return x_files
 
-    # Direct route for Facebook Photo/Album/Mixed posts (NOT reels).
+    # Direct route for Facebook Photo/Album/Mixed/Text posts (NOT reels).
     if is_facebook_photo and not force_audio:
-        progress_cb("📸 Fetching Facebook photo(s)...")
+        tried_direct_fb = True
+        progress_cb("📸 Fetching Facebook post content...")
         fb_files = extract_facebook_media(url, target_dir)
         if fb_files:
             return fb_files
-        raise Exception(
-            "Could not extract this Facebook photo post. It may be private, deleted, or region-locked."
-        )
+        # Only hard-fail strictly on photo-only URLs; /posts/, permalink.php, story_fbid= may contain DASH videos for yt-dlp
+        if not any(tok in u_lower for tok in ("/posts/", "permalink.php", "story_fbid=")):
+            raise Exception(
+                "Could not extract this Facebook photo post. It may be private, deleted, or region-locked."
+            )
 
-    for mode, fmt in formats:
-        try:
-            if is_youtube_playlist:
-                progress_cb(f"📋 Downloading YouTube Playlist items (Audio: {force_audio})...")
-            elif force_audio or mode == "audio":
-                progress_cb("🎵 Extracting high-quality Audio stream...")
-            elif mode == "best_video":
-                progress_cb("⚡ Fetching best original quality stream...")
-            else:
-                progress_cb("⚡ Adapting optimized stream to fit within 49MB...")
+    cookie_cascade = _youtube_cookie_mode_cascade(url)
+    for use_cookies, ext_args in cookie_cascade:
+        should_try_next_cookie_mode = False
+        for mode, fmt in formats:
+            try:
+                if is_youtube_playlist:
+                    progress_cb(f"📋 Downloading YouTube Playlist items (Audio: {force_audio})...")
+                elif force_audio or mode == "audio":
+                    progress_cb("🎵 Extracting high-quality Audio stream...")
+                elif mode == "best_video":
+                    progress_cb("⚡ Fetching best original quality stream...")
+                else:
+                    progress_cb("⚡ Adapting optimized stream to fit within 49MB...")
 
-            with yt_dlp.YoutubeDL(build_ydl_opts(fmt, target_dir, is_playlist=is_youtube_playlist, progress_cb=progress_cb, job_id=job_id)) as ydl:
+                ydl_opts = build_ydl_opts(
+                    fmt,
+                    target_dir,
+                    is_playlist=is_youtube_playlist,
+                    progress_cb=progress_cb,
+                    job_id=job_id,
+                    use_cookies=use_cookies,
+                    extractor_args=ext_args,
+                    audio_extract_mp3=bool(force_audio or mode == "audio"),
+                )
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info and info.get("is_live"):
+                        raise Exception("Active live streams cannot be downloaded while broadcasting.")
 
-
-                info = ydl.extract_info(url, download=True)
-                entries = info.get("entries") if (info and info.get("_type") == "playlist") else [info]
-                files = []
-                for entry in entries:
-                    if not entry:
-                        continue
-                    fpath = find_file(ydl, entry)
-                    if fpath and os.path.exists(fpath):
-                        ent_title = entry.get("title") or entry.get("fulltitle") or ""
-                        # If title is numeric, generic ID, or ugly view/reaction stats, try description or uploader
-                        if not ent_title or str(ent_title).isdigit() or re.match(r'^(?:verified account\s*)?\[?[0-9]+\]?$', str(ent_title), re.IGNORECASE) or is_ugly_stats_string(ent_title):
+                    info = ydl.extract_info(url, download=True)
+                    entries = info.get("entries") if (info and info.get("_type") == "playlist") else [info]
+                    files = []
+                    extra_caption_chunks = []
+                    for entry in entries:
+                        if not entry:
+                            continue
+                        fpath = find_file(ydl, entry)
+                        if fpath and os.path.exists(fpath):
+                            ent_title = entry.get("title") or entry.get("fulltitle") or ""
                             desc = entry.get("description") or ""
-                            clean_desc = None
-                            if desc:
-                                for line in desc.split("\n"):
-                                    line_c = re.sub(r'#\S+', '', line).strip()
-                                    if len(line_c) > 3 and not is_ugly_stats_string(line_c):
-                                        clean_desc = line_c[:80].strip()
-                                        break
-                            uploader = entry.get("uploader") or entry.get("channel") or entry.get("uploader_id")
-                            if clean_desc:
-                                ent_title = clean_desc
-                            elif uploader:
-                                ent_title = f"Reel by @{uploader}"
+                            if (is_instagram or is_facebook or "tiktok.com" in u_lower) and not force_audio and len(desc.strip()) > 200 and not extra_caption_chunks:
+                                for chunk in split_telegram_text(desc.strip()):
+                                    extra_caption_chunks.append(("text_only", html.escape(chunk, quote=False), False))
+
+                            # If title is numeric, generic ID, or ugly view/reaction stats, try description or uploader
+                            if not ent_title or str(ent_title).isdigit() or re.match(r'^(?:verified account\s*)?\[?[0-9]+\]?$', str(ent_title), re.IGNORECASE) or is_ugly_stats_string(ent_title):
+                                clean_desc = None
+                                if desc:
+                                    for line in desc.split("\n"):
+                                        line_c = re.sub(r'#\S+', '', line).strip()
+                                        if len(line_c) > 3 and not is_ugly_stats_string(line_c):
+                                            clean_desc = line_c[:80].strip()
+                                            break
+                                uploader = entry.get("uploader") or entry.get("channel") or entry.get("uploader_id")
+                                if clean_desc:
+                                    ent_title = clean_desc
+                                elif uploader:
+                                    ent_title = f"Reel by @{uploader}"
+                                else:
+                                    ent_title = "Video"
                             else:
-                                ent_title = "Video"
-                        else:
-                            # Clean any stats prefix if title has '179K views · 213K reactions | Actual title'
-                            ent_title = clean_media_title(ent_title, default="Video")
+                                ent_title = clean_media_title(ent_title, default="Video")
 
-                        is_aud = force_audio or mode == "audio"
-                        files.append((fpath, ent_title, is_aud))
+                            is_aud = force_audio or mode == "audio"
+                            files.append((fpath, ent_title, is_aud))
 
-                if files:
-                    ok_files = [(f, t, is_aud) for f, t, is_aud in files if os.path.getsize(f) <= MAX_TELEGRAM_SIZE_BYTES]
-                    if ok_files:
-                        return ok_files
-                    progress_cb("⚠️ File exceeded size limit, adapting format...")
-                    continue
+                    if files:
+                        ok_files = [(f, t, is_aud) for f, t, is_aud in files if os.path.getsize(f) <= MAX_TELEGRAM_SIZE_BYTES]
+                        if ok_files:
+                            return extra_caption_chunks + ok_files if extra_caption_chunks else ok_files
+                        progress_cb("⚠️ File exceeded size limit, adapting format...")
+                        continue
 
-        except DownloadCancelledException:
-            raise
-        except Exception as e:
-            if (job_id and is_job_cancelled(job_id)) or "cancelled" in str(e).lower():
-                raise DownloadCancelledException("Download cancelled by user.")
-            last_error = str(e)
-            if "no video" in last_error.lower() or any(x in last_error for x in ["Sign in", "LOGIN_REQUIRED", "Private video", "Cannot parse data", "members only", "registered users", "only available"]):
-                break
-            continue
-
+            except DownloadCancelledException:
+                raise
+            except Exception as e:
+                if (job_id and is_job_cancelled(job_id)) or "cancelled" in str(e).lower():
+                    raise DownloadCancelledException("Download cancelled by user.")
+                last_error = str(e)
+                err_low = last_error.lower()
+                if "live streams cannot be downloaded" in err_low:
+                    raise
+                # For YouTube multi-tier cascade, allow switching client / cookies on page reload or sign-in errors
+                if _is_youtube_url(url) and any(
+                    tok in err_low for tok in (
+                        "page needs to be reloaded", "sign in", "confirm you're not a bot",
+                        "bot", "requested format is not available", "login_required", "n challenge"
+                    )
+                ):
+                    should_try_next_cookie_mode = True
+                    break
+                if "no video" in err_low or any(x in last_error for x in ["Sign in", "LOGIN_REQUIRED", "Private video", "Cannot parse data", "members only", "registered users", "only available"]):
+                    break
+                continue
+        if not should_try_next_cookie_mode:
+            break
 
     if not force_audio:
-        if is_twitter:
+        if is_twitter and not tried_direct_twitter:
             progress_cb("🐦 Fetching Twitter / X post content...")
             x_files = extract_twitter_media(url, target_dir)
             if x_files:
                 return x_files
 
-        if is_instagram:
-            progress_cb("📸 Fetching high-resolution Instagram photo(s)...")
+        if is_instagram and not tried_direct_ig:
+            progress_cb("📸 Fetching high-resolution Instagram media...")
             ig_files = extract_instagram_media(url, target_dir)
             if ig_files:
                 return ig_files
 
-        if is_facebook:
-            progress_cb("📸 Fetching high-resolution Facebook photo(s)...")
+        if is_facebook and not tried_direct_fb:
+            progress_cb("📸 Fetching high-resolution Facebook media...")
             fb_files = extract_facebook_media(url, target_dir)
             if fb_files:
                 return fb_files
+
+        if is_reddit:
+            progress_cb("👾 Fetching Reddit post media...")
+            rd_files = extract_reddit_media(url, target_dir)
+            if rd_files:
+                return rd_files
+
+        # Direct HTTP media fallback (direct .jpg/.png/.gif/.webp/.mp3/.mp4 CDN links)
+        direct_files = extract_direct_media(url, target_dir, max_bytes=quota_limit)
+        if direct_files:
+            return direct_files
+    else:
+        # Force audio fallback: extract video via direct social scraper then convert to MP3
+        fallback_items = None
+        if is_twitter:
+            fallback_items = extract_twitter_media(url, target_dir)
+        elif is_threads:
+            fallback_items = extract_threads_media(url, target_dir)
+        elif is_pinterest:
+            fallback_items = extract_pinterest_media(url, target_dir)
+        if fallback_items:
+            audio_results = []
+            for idx, item in enumerate(fallback_items):
+                fpath = item[0]
+                if fpath != "text_only" and os.path.exists(fpath) and os.path.splitext(fpath)[1].lower() in (".mp4", ".mov", ".webm", ".mkv"):
+                    mp3_path = os.path.join(target_dir, f"audio_{int(time.time()*1000)}_{idx}.mp3")
+                    converted = _extract_audio_with_ffmpeg(fpath, mp3_path)
+                    if converted:
+                        audio_results.append((converted, item[1], True))
+            if audio_results:
+                return audio_results
 
     raise Exception(last_error or "Download failed completely.")
 

@@ -1,5 +1,6 @@
 import os
 import json
+import copy
 import time
 import tempfile
 import urllib.parse
@@ -63,36 +64,36 @@ def load_users():
     now = time.time()
     with USERS_CACHE_LOCK:
         if _USERS_CACHE is not None and (now - _USERS_CACHE_TIME) < USERS_CACHE_TTL:
-            return _USERS_CACHE
+            return copy.deepcopy(_USERS_CACHE)
 
-    users = load_json(USERS_FILE)
-    if not isinstance(users, dict):
-        users = {}
+        users = load_json(USERS_FILE)
+        if not isinstance(users, dict):
+            users = {}
 
-    changed = False
-    if OWNER_ID and OWNER_ID not in users:
-        users[OWNER_ID] = {
-            "name": "Bot Owner",
-            "role": "owner",
-            "subscribed_at": int(time.time()),
-            "expires_at": None,
-            "total_downloads": 0,
-            "referral_count": 0
-        }
-        changed = True
+        changed = False
+        if OWNER_ID and OWNER_ID not in users:
+            users[OWNER_ID] = {
+                "name": "Bot Owner",
+                "role": "owner",
+                "subscribed_at": int(time.time()),
+                "expires_at": None,
+                "total_downloads": 0,
+                "referral_count": 0
+            }
+            changed = True
 
-    if changed:
-        save_json(USERS_FILE, users)
+        if changed:
+            save_json(USERS_FILE, users)
 
-    with USERS_CACHE_LOCK:
         _USERS_CACHE = users
         _USERS_CACHE_TIME = now
-    return users
+        return copy.deepcopy(users)
 
 def save_users(users):
     """Atomically saves the users database."""
-    save_json(USERS_FILE, users)
-    invalidate_users_cache()
+    with USERS_CACHE_LOCK:
+        save_json(USERS_FILE, users)
+        invalidate_users_cache()
 
 def is_user_banned(user_id, users=None):
     """Checks if a user has been banned by Admin."""
@@ -108,42 +109,44 @@ def ban_user(user_id, reason="Spam / Abuse Violation"):
     uid = str(user_id)
     if uid == str(OWNER_ID):
         return False, "Cannot ban the Admin / Owner."
-    users = load_users()
-    if uid not in users:
-        users[uid] = {
-            "name": f"User_{uid[-4:]}",
-            "role": "banned",
-            "is_banned": True,
-            "banned_at": int(time.time()),
-            "ban_reason": reason,
-            "total_downloads": 0
-        }
-    else:
-        users[uid]["role"] = "banned"
-        users[uid]["is_banned"] = True
-        users[uid]["banned_at"] = int(time.time())
-        users[uid]["ban_reason"] = reason
+    with USERS_CACHE_LOCK:
+        users = load_users()
+        if uid not in users:
+            users[uid] = {
+                "name": f"User_{uid[-4:]}",
+                "role": "banned",
+                "is_banned": True,
+                "banned_at": int(time.time()),
+                "ban_reason": reason,
+                "total_downloads": 0
+            }
+        else:
+            users[uid]["role"] = "banned"
+            users[uid]["is_banned"] = True
+            users[uid]["banned_at"] = int(time.time())
+            users[uid]["ban_reason"] = reason
 
-    save_users(users)
+        save_users(users)
     return True, f"User {uid} has been banned."
 
 def unban_user(user_id):
     """Unbans a user and restores their account, preserving active subscription status."""
     uid = str(user_id)
-    users = load_users()
-    if uid not in users or not (users[uid].get("role") == "banned" or users[uid].get("is_banned")):
-        return False, f"User {uid} is not banned."
+    with USERS_CACHE_LOCK:
+        users = load_users()
+        if uid not in users or not (users[uid].get("role") == "banned" or users[uid].get("is_banned")):
+            return False, f"User {uid} is not banned."
 
-    exp_ts = users[uid].get("expires_at")
-    if exp_ts and exp_ts > time.time():
-        users[uid]["role"] = "subscriber"
-    else:
-        users[uid]["role"] = "trial"
+        exp_ts = users[uid].get("expires_at")
+        if exp_ts and exp_ts > time.time():
+            users[uid]["role"] = "subscriber"
+        else:
+            users[uid]["role"] = "trial"
 
-    users[uid]["is_banned"] = False
-    users[uid].pop("banned_at", None)
-    users[uid].pop("ban_reason", None)
-    save_users(users)
+        users[uid]["is_banned"] = False
+        users[uid].pop("banned_at", None)
+        users[uid].pop("ban_reason", None)
+        save_users(users)
     return True, f"User {uid} has been unbanned and restored."
 
 
@@ -212,22 +215,53 @@ def is_user_active(user_id, users=None):
 
     return False, "subscriber", 0, name, 0
 
+_IN_FLIGHT_TRIAL_SLOTS = {}
+
+def reserve_trial_slot(user_id):
+    """Atomically reserves a monthly free-trial slot before dispatching async download work."""
+    uid_str = str(user_id)
+    if uid_str == str(OWNER_ID):
+        return True
+    with USERS_CACHE_LOCK:
+        users = load_users()
+        is_act, role, _, _, trials_left = is_user_active(uid_str, users)
+        if not is_act:
+            return False
+        if role != "trial":
+            return True
+        inflight = _IN_FLIGHT_TRIAL_SLOTS.get(uid_str, 0)
+        if trials_left - inflight <= 0:
+            return False
+        _IN_FLIGHT_TRIAL_SLOTS[uid_str] = inflight + 1
+        return True
+
+def release_trial_slot(user_id):
+    """Releases a previously reserved in-flight trial slot."""
+    uid_str = str(user_id)
+    with USERS_CACHE_LOCK:
+        inflight = _IN_FLIGHT_TRIAL_SLOTS.get(uid_str, 0)
+        if inflight <= 1:
+            _IN_FLIGHT_TRIAL_SLOTS.pop(uid_str, None)
+        else:
+            _IN_FLIGHT_TRIAL_SLOTS[uid_str] = inflight - 1
+
 def record_user_download(user_id, file_size_bytes=0):
     """Atomically records user download and increments monthly bandwidth / quota counters."""
-    users = load_users()
-    uid = str(user_id)
-    if uid in users:
-        u = users[uid]
-        u["total_downloads"] = u.get("total_downloads", 0) + 1
-        current_month = datetime.now().strftime("%Y-%m")
-        if u.get("free_month") != current_month:
-            u["free_month"] = current_month
-            u["trial_used"] = 0
-            u["free_bytes_used"] = 0
-        if u.get("role") == "trial":
-            u["trial_used"] = u.get("trial_used", 0) + 1
-            u["free_bytes_used"] = u.get("free_bytes_used", 0) + int(file_size_bytes)
-        save_users(users)
+    with USERS_CACHE_LOCK:
+        users = load_users()
+        uid = str(user_id)
+        if uid in users:
+            u = users[uid]
+            u["total_downloads"] = u.get("total_downloads", 0) + 1
+            current_month = datetime.now().strftime("%Y-%m")
+            if u.get("free_month") != current_month:
+                u["free_month"] = current_month
+                u["trial_used"] = 0
+                u["free_bytes_used"] = 0
+            if u.get("role") == "trial":
+                u["trial_used"] = u.get("trial_used", 0) + 1
+                u["free_bytes_used"] = u.get("free_bytes_used", 0) + int(file_size_bytes)
+            save_users(users)
 
 
 def add_or_renew_subscription(user_id, days=30, name=None, payment_ref=None):
@@ -235,58 +269,65 @@ def add_or_renew_subscription(user_id, days=30, name=None, payment_ref=None):
     Activates or extends a subscriber plan.
     Automatically rewards referrer with +7 Free Days if this is a first-time subscriber!
     """
-    users = load_users()
     uid = str(user_id)
     now = int(time.time())
-    user_data = users.get(uid, {})
+    notify_ref = None
+    with USERS_CACHE_LOCK:
+        users = load_users()
+        user_data = users.get(uid, {})
 
-    curr_exp = user_data.get("expires_at")
-    base_time = max(curr_exp, now) if (curr_exp and curr_exp > now) else now
-    new_exp = base_time + (days * 86400)
+        curr_exp = user_data.get("expires_at")
+        base_time = max(curr_exp, now) if (curr_exp and curr_exp > now) else now
+        new_exp = base_time + (days * 86400)
 
-    user_name = name or user_data.get("name", f"User_{uid[-4:]}")
-    payments = user_data.get("payments", [])
-    if payment_ref:
-        payments.append({"date": now, "ref": payment_ref, "days": days, "amount": SUBSCRIPTION_PRICE_INR})
+        user_name = name or user_data.get("name", f"User_{uid[-4:]}")
+        payments = list(user_data.get("payments", []))
+        if payment_ref:
+            payments.append({"date": now, "ref": payment_ref, "days": days, "amount": SUBSCRIPTION_PRICE_INR})
 
-    referred_by = user_data.get("referred_by")
-    was_trial = (user_data.get("role", "trial") == "trial")
+        referred_by = user_data.get("referred_by")
+        was_trial = (user_data.get("role", "trial") == "trial")
 
-    users[uid] = {
-        "name": user_name,
-        "role": "subscriber",
-        "subscribed_at": user_data.get("subscribed_at", now),
-        "expires_at": new_exp,
-        "total_downloads": user_data.get("total_downloads", 0),
-        "referral_count": user_data.get("referral_count", 0),
-        "referred_by": referred_by,
-        "payments": payments
-    }
+        users[uid] = {
+            "name": user_name,
+            "role": "subscriber",
+            "subscribed_at": user_data.get("subscribed_at", now),
+            "expires_at": new_exp,
+            "total_downloads": user_data.get("total_downloads", 0),
+            "referral_count": user_data.get("referral_count", 0),
+            "referred_by": referred_by,
+            "payments": payments
+        }
 
-    # 🎁 REFERRAL REWARD ENGINE: +7 Free Days for referrer
-    if was_trial and referred_by and str(referred_by) in users and str(referred_by) != uid:
-        ref_uid = str(referred_by)
-        ref_user = users[ref_uid]
-        ref_user["referral_count"] = ref_user.get("referral_count", 0) + 1
+        # 🎁 REFERRAL REWARD ENGINE: +7 Free Days for referrer
+        if was_trial and referred_by and str(referred_by) in users and str(referred_by) != uid:
+            ref_uid = str(referred_by)
+            ref_user = users[ref_uid]
+            ref_user["referral_count"] = ref_user.get("referral_count", 0) + 1
 
-        if ref_user.get("role") == "subscriber":
-            ref_exp = ref_user.get("expires_at")
-            ref_base = max(ref_exp, now) if (ref_exp and ref_exp > now) else now
-            ref_user["expires_at"] = ref_base + (7 * 86400)
-            print(f"🎁 Granted +7 Days Referral Bonus to Referrer {ref_uid} ({ref_user.get('name')})")
+            if ref_user.get("role") == "subscriber":
+                ref_exp = ref_user.get("expires_at")
+                ref_base = max(ref_exp, now) if (ref_exp and ref_exp > now) else now
+                ref_user["expires_at"] = ref_base + (7 * 86400)
+                print(f"🎁 Granted +7 Days Referral Bonus to Referrer {ref_uid} ({ref_user.get('name')})")
+                notify_ref = (ref_uid, user_name, ref_user["referral_count"])
 
-            send_msg(
-                ref_uid,
-                f"🎉 <b>Referral Bonus Reward!</b>\n\n"
-                f"Your friend <b>*{user_name}*</b> just subscribed!\n"
-                f"🎁 <b>*+7 Days of Free Unlimited Access*</b> have been added to your account.\n"
-                f"👥 Total Friends Referred: <b>*{ref_user['referral_count']}*</b>\n\n"
-                f"Thank you for sharing Eternal Automation!",
-                parse_mode="HTML"
-            )
+        save_users(users)
+        saved_entry = copy.deepcopy(users[uid])
 
-    save_users(users)
-    return users[uid]
+    if notify_ref:
+        ref_uid, u_name, ref_count = notify_ref
+        send_msg(
+            ref_uid,
+            f"🎉 <b>Referral Bonus Reward!</b>\n\n"
+            f"Your friend <b>{escape_html(u_name)}</b> just subscribed!\n"
+            f"🎁 <b>+7 Days of Free Unlimited Access</b> have been added to your account.\n"
+            f"👥 Total Friends Referred: <b>{ref_count}</b>\n\n"
+            f"Thank you for sharing Eternal Automation!",
+            parse_mode="HTML"
+        )
+
+    return saved_entry
 
 def get_upi_qr_url(user_id, amount=20):
     """Generates dynamic UPI QR Code via UPI Intent Spec."""
@@ -301,6 +342,9 @@ def check_and_send_expiry_reminders():
 
     now = int(time.time())
     today_date = datetime.now().strftime("%Y-%m-%d")
+
+    # Prune stale reminder entries older than 7 days
+    reminders = {k: ts for k, ts in reminders.items() if isinstance(ts, (int, float)) and (now - ts) < 604800}
 
     for uid, data in users.items():
         if data.get("role") == "owner" or str(uid) == OWNER_ID:
@@ -317,22 +361,22 @@ def check_and_send_expiry_reminders():
         rem_msg = None
 
         if 2 * 86400 < seconds_left <= 3 * 86400:
-            rem_key = f"{uid}<i>3d</i>{today_date}"
+            rem_key = f"{uid}_3d_{today_date}"
             rem_msg = (
                 f"⏳ <b>Subscription Renewal Notice</b>\n\n"
-                f"Hello {user_name}! Your subscription expires in <b>*3 Days*</b>.\n\n"
+                f"Hello {user_name}! Your subscription expires in <b>3 Days</b>.\n\n"
                 f"💎 Renew now for just ₹{SUBSCRIPTION_PRICE_INR}/month to keep uninterrupted HD downloads 24/7!\n"
                 f"💳 UPI ID: <code>{UPI_ID}</code> <b>(Tap to copy)</b>"
             )
         elif 0 < seconds_left <= 1 * 86400:
-            rem_key = f"{uid}<i>1d</i>{today_date}"
+            rem_key = f"{uid}_1d_{today_date}"
             rem_msg = (
                 f"⚠️ <b>Final Reminder: 1 Day Left!</b> ⚠️\n\n"
-                f"Hello {user_name}! Your unlimited download access expires in <b>*24 Hours*</b>.\n\n"
+                f"Hello {user_name}! Your unlimited download access expires in <b>24 Hours</b>.\n\n"
                 f"💎 Send ₹{SUBSCRIPTION_PRICE_INR} to <code>{UPI_ID}</code> to stay active!"
             )
         elif -1 * 86400 <= seconds_left <= 0:
-            rem_key = f"{uid}<i>expired</i>{today_date}"
+            rem_key = f"{uid}_expired_{today_date}"
             rem_msg = (
                 f"🔴 <b>Subscription Expired Today</b>\n\n"
                 f"Your unlimited access has expired. Send any link to get your renewal QR code and reactivate in 1 minute!"
@@ -354,7 +398,7 @@ def send_backup_to_owner():
         with open(USERS_FILE, "rb") as f:
             tg(
                 "sendDocument",
-                data={"chat_id": OWNER_ID, "caption": caption, "parse_mode": "Markdown"},
+                data={"chat_id": OWNER_ID, "caption": caption, "parse_mode": "HTML"},
                 files={"document": (f"users_backup_{timestamp}.json", f, "application/json")},
                 timeout=60
             )

@@ -4,8 +4,10 @@ import time
 import json
 import uuid
 import shutil
+import threading
 import traceback
 from datetime import datetime
+import requests
 
 from config import (
     BOT_TOKEN, OWNER_ID, UPI_ID, ADMIN_HANDLE, SUBSCRIPTION_PRICE_INR,
@@ -15,13 +17,16 @@ from config import (
 )
 from telegram_api import (
     tg, send_msg, send_photo_url, delete_msg, edit_msg,
-    escape_html, REMOVE_KEYBOARD, TG_SESSION
+    escape_html, REMOVE_KEYBOARD, TG_SESSION,
+    get_polling_session, sanitize_error, get_bot_username
 )
 from users import (
     load_users, save_users, is_user_active, add_or_renew_subscription,
     get_upi_qr_url, invalidate_users_cache, send_backup_to_owner, record_user_download,
+    reserve_trial_slot, release_trial_slot,
     ban_user, unban_user, is_user_banned, get_banned_users, save_json, load_json
 )
+from delivery import deliver_media_items
 
 from downloader import (
     download_media, extract_urls, is_safe_url, detect_platform,
@@ -51,10 +56,40 @@ from cookie_refresher import (
 
 USER_DOWNLOAD_HISTORY = {}
 PENDING_MEDIA_REQUESTS = {}
+_JOB_OWNERS = {}
+_SCREENSHOT_HISTORY = {}
+_PENDING_LOCK = threading.Lock()
+_RATE_LOCK = threading.Lock()
+_CHANNEL_POSTS_LOCK = threading.Lock()
+PENDING_REQUEST_TTL = 900  # 15 minutes
 CHANNEL_SEEN_POSTS_FILE = os.path.join(os.path.dirname(__file__), "channel_seen_posts.json")
 
 _channel_seen_posts = {}
 _channel_seen_loaded = False
+
+def _prune_runtime_maps():
+    """Evicts expired pending requests, job owner entries, and stale rate-limit windows."""
+    now = time.time()
+    with _PENDING_LOCK:
+        stale_reqs = [k for k, v in PENDING_MEDIA_REQUESTS.items() if (now - v.get("created_at", 0)) > PENDING_REQUEST_TTL]
+        for k in stale_reqs:
+            PENDING_MEDIA_REQUESTS.pop(k, None)
+        stale_jobs = [k for k, (_, ts) in _JOB_OWNERS.items() if (now - ts) > 3600]
+        for k in stale_jobs:
+            _JOB_OWNERS.pop(k, None)
+    with _RATE_LOCK:
+        for uid in list(USER_DOWNLOAD_HISTORY.keys()):
+            kept = [t for t in USER_DOWNLOAD_HISTORY[uid] if now - t < 3600]
+            if kept:
+                USER_DOWNLOAD_HISTORY[uid] = kept
+            else:
+                USER_DOWNLOAD_HISTORY.pop(uid, None)
+        for uid in list(_SCREENSHOT_HISTORY.keys()):
+            kept = [t for t in _SCREENSHOT_HISTORY[uid] if now - t < 600]
+            if kept:
+                _SCREENSHOT_HISTORY[uid] = kept
+            else:
+                _SCREENSHOT_HISTORY.pop(uid, None)
 
 def load_channel_seen_posts():
     global _channel_seen_posts, _channel_seen_loaded
@@ -103,27 +138,28 @@ def check_and_record_channel_post(chat_id, msg_id, text: str) -> bool:
     Returns False if post is fresh.
     """
     global _channel_seen_posts
-    load_channel_seen_posts()
-    norm = normalize_channel_headline(text)
-    if not norm or len(norm) < 15:
-        return False
-    
-    now = time.time()
-    # Prune posts older than 48 hours (172800 seconds)
-    cutoff = now - 172800
-    expired = [k for k, v in _channel_seen_posts.items() if isinstance(v, dict) and v.get("ts", 0) < cutoff]
-    for k in expired:
-        del _channel_seen_posts[k]
-    
-    if norm in _channel_seen_posts:
-        prev_info = _channel_seen_posts[norm]
-        if isinstance(prev_info, dict) and prev_info.get("msg_id") == msg_id:
+    with _CHANNEL_POSTS_LOCK:
+        load_channel_seen_posts()
+        norm = normalize_channel_headline(text)
+        if not norm or len(norm) < 15:
             return False
-        return True
-    
-    _channel_seen_posts[norm] = {"msg_id": msg_id, "ts": now, "chat_id": chat_id}
-    save_channel_seen_posts()
-    return False
+
+        now = time.time()
+        # Prune posts older than 48 hours (172800 seconds)
+        cutoff = now - 172800
+        expired = [k for k, v in _channel_seen_posts.items() if isinstance(v, dict) and v.get("ts", 0) < cutoff]
+        for k in expired:
+            del _channel_seen_posts[k]
+
+        if norm in _channel_seen_posts:
+            prev_info = _channel_seen_posts[norm]
+            if isinstance(prev_info, dict) and prev_info.get("msg_id") == msg_id:
+                return False
+            return True
+
+        _channel_seen_posts[norm] = {"msg_id": msg_id, "ts": now, "chat_id": chat_id}
+        save_channel_seen_posts()
+        return False
 
 def check_rate_limit(user_id, is_owner=False):
     """
@@ -137,32 +173,33 @@ def check_rate_limit(user_id, is_owner=False):
 
     now = time.time()
     uid = str(user_id)
-    history = USER_DOWNLOAD_HISTORY.get(uid, [])
-    # Keep only timestamps in the last 3600s
-    history = [t for t in history if now - t < 3600]
-    USER_DOWNLOAD_HISTORY[uid] = history
+    with _RATE_LOCK:
+        history = USER_DOWNLOAD_HISTORY.get(uid, [])
+        # Keep only timestamps in the last 3600s
+        history = [t for t in history if now - t < 3600]
+        USER_DOWNLOAD_HISTORY[uid] = history
 
-    # 1. Burst flood check (more than 4 requests in last 15s)
-    recent_burst = [t for t in history if now - t < 15]
-    if len(recent_burst) >= 4:
-        return False, 1, "burst"
+        # 1. Burst flood check (more than 4 requests in last 15s)
+        recent_burst = [t for t in history if now - t < 15]
+        if len(recent_burst) >= 4:
+            return False, 1, "burst"
 
-    # 2. Hourly limit check
-    if len(history) >= MAX_DOWNLOADS_PER_HOUR:
-        oldest = history[0]
-        wait_mins = max(1, int((3600 - (now - oldest)) / 60))
-        return False, wait_mins, "hourly"
+        # 2. Hourly limit check
+        if len(history) >= MAX_DOWNLOADS_PER_HOUR:
+            oldest = history[0]
+            wait_mins = max(1, int((3600 - (now - oldest)) / 60))
+            return False, wait_mins, "hourly"
 
-    history.append(now)
-    USER_DOWNLOAD_HISTORY[uid] = history
-    return True, 0, None
+        history.append(now)
+        USER_DOWNLOAD_HISTORY[uid] = history
+        return True, 0, None
 
 
 # -----------------------
 # CONCURRENT MEDIA PROCESSING (ISOLATED JOB DIRECTORIES)
 # -----------------------
 
-def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_choice="best", existing_progress_msg_id=None, custom_job_id=None):
+def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_choice="best", existing_progress_msg_id=None, custom_job_id=None, estimated_large=False, reserved_trial=False):
     """
     Executes media downloading and uploads result to Telegram.
     Each job operates in an isolated temporary directory to prevent concurrency collisions!
@@ -170,6 +207,8 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
     job_id = custom_job_id or uuid.uuid4().hex[:10]
     job_dir = os.path.join(DOWNLOADS_DIR, f"job_{job_id}")
     os.makedirs(job_dir, exist_ok=True)
+    with _PENDING_LOCK:
+        _JOB_OWNERS.setdefault(job_id, (str(user_id or chat_id), time.time()))
 
     progress_msg_id = existing_progress_msg_id
     action_type = "Audio" if force_audio else "Media"
@@ -185,7 +224,7 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
         try:
             p_resp = send_msg(
                 chat_id,
-                f"⚡ <b>Processing {platform} {action_type}...</b>\n_Connecting to ultra-fast dedicated pipeline..._",
+                f"⚡ <b>Processing {platform} {action_type}...</b>\n<i>Connecting to ultra-fast dedicated pipeline...</i>",
                 reply_markup=stop_kb,
                 parse_mode="HTML"
             )
@@ -213,6 +252,7 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
             pass
 
     files = []
+    sent = 0
     try:
         if is_job_cancelled(job_id):
             raise DownloadCancelledException("Download cancelled by user.")
@@ -225,6 +265,13 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
             is_paid = False
 
         user_quota_bytes = queue_manager.get_user_quota_bytes(user_id or chat_id, is_paid)
+
+        # Pre-download Heavy Lane gating when probe already detected >50 MB stream
+        if estimated_large and quality_choice == "best" and not force_audio:
+            def notify_heavy_pre(pos):
+                update_progress(f"⏳ <b>Queued for Heavy Transfer (Position #{pos})</b>\n<i>Waiting for active heavy job to finish to keep phone server healthy...</i>")
+            if queue_manager.acquire_heavy_slot(user_id or chat_id, job_id, notify_cb=notify_heavy_pre) == -1:
+                raise DownloadCancelledException("Download cancelled while queued.")
 
         t_down_start = time.time()
         print(f"🎬 [Chat {chat_id}] Processing {platform} link (Job: {job_id}): {url[:70]} (AudioMode: {force_audio}, Quality: {quality_choice}, Quota: {user_quota_bytes // (1024*1024)}MB)")
@@ -254,221 +301,38 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
         if is_heavy:
             def notify_heavy_pos(pos):
                 update_progress(f"⏳ <b>Queued for Heavy Transfer (Position #{pos})</b>\n<i>Waiting for active transfer to finish to keep phone server healthy...</i>")
-            queue_manager.acquire_heavy_slot(user_id or chat_id, job_id, notify_cb=notify_heavy_pos)
+            if queue_manager.acquire_heavy_slot(user_id or chat_id, job_id, notify_cb=notify_heavy_pos) == -1:
+                raise DownloadCancelledException("Download cancelled while queued.")
 
         # Upload phase
         update_progress("📤 <b>Uploading in Original Quality...</b>")
         t_up_start = time.time()
         sent = 0
+        notice_sent = False
 
-        # 1. Deliver any standalone text chunks first (e.g. unrolled Twitter/X threads)
+        # 1. Deliver any standalone text chunks first (e.g. unrolled Twitter/X threads, long captions)
         for _, t_content, _ in text_items:
             r = send_msg(chat_id, t_content, parse_mode="HTML")
             if r.ok:
                 sent += 1
 
-        def _deliver_single_item(item):
-            nonlocal sent
-            if is_job_cancelled(job_id):
-                raise DownloadCancelledException("Download cancelled by user.")
-
-            file_path = item[0]
-            title = item[1] if len(item) > 1 else "Media"
-            is_audio_fallback = item[2] if len(item) > 2 else False
-
-            if not os.path.exists(file_path):
-                return
-
-            ext = os.path.splitext(file_path)[1].lower()
-            caption_text = format_caption(title, file_path, is_audio_fallback=is_audio_fallback, is_explicit_audio=force_audio)
-            data_dict = {"chat_id": chat_id, "parse_mode": "HTML"}
-            if caption_text:
-                data_dict["caption"] = caption_text
-
-            fsize = os.path.getsize(file_path) if os.path.exists(file_path) else 0
-            thumb_file = generate_video_thumbnail(file_path) if ext in (".mp4", ".mov", ".mkv", ".webm") else None
-            clean_vname = format_clean_video_filename(title, ext=ext)
-            v_meta = get_video_metadata(file_path) if ext in (".mp4", ".mov", ".mkv", ".webm") else {}
-
-            if fsize >= 49 * 1024 * 1024:
-                # Large Heavy Transfer (>= 50 MB up to 4 GB): Route via MTProto
-                if fsize > 2000 * 1024 * 1024 and not mtproto_uploader.has_premium_user():
-                    delete_msg(chat_id, progress_msg_id)
-                    send_msg(
-                        chat_id,
-                        f"⚠️ <b>Large File Delivery Notice ({fsize // (1024*1024)} MB)</b>\n\n"
-                        f"Files exceeding 2 GB require a valid Telegram Premium user session (up to 4 GB).\n\n"
-                        f"💡 Please configure <code>USER_SESSION_STRING</code> or contact {ADMIN_HANDLE}.",
-                        parse_mode="HTML"
-                    )
-                elif mtproto_uploader.is_available():
-                    if ext in (".mp3", ".m4a", ".wav", ".ogg") or is_audio_fallback or force_audio:
-                        clean_name = clean_media_title(title, default="Audio Track")
-                        ok = mtproto_uploader.send_audio_sync(
-                            chat_id, file_path, caption=caption_text or "",
-                            title=clean_name[:64], performer="Eternal Automation",
-                            progress_msg_id=progress_msg_id, tg_edit_func=edit_msg
-                        )
-                        if ok: sent += 1
-                    else:
-                        ok = mtproto_uploader.send_video_sync(
-                            chat_id, file_path,
-                            caption=caption_text or "",
-                            duration=v_meta.get("duration"),
-                            width=v_meta.get("width"),
-                            height=v_meta.get("height"),
-                            thumb_path=thumb_file,
-                            progress_msg_id=progress_msg_id,
-                            tg_edit_func=edit_msg
-                        )
-                        if ok: sent += 1
-                else:
-                    print(f"⚠️ MTProto unavailable for large file {file_path} ({fsize // (1024*1024)}MB)")
-                    delete_msg(chat_id, progress_msg_id)
-                    send_msg(
-                        chat_id,
-                        f"⚠️ <b>Large File Delivery Notice ({fsize // (1024*1024)} MB)</b>\n\n"
-                        f"Telegram's MTProto high-speed gateway is currently completing a brief cooldown.\n\n"
-                        f"💡 <b>Tip:</b> Choose <b>⚖️ Balanced Quality (< 50 MB)</b> or <b>🎵 MP3 Audio</b> for immediate delivery right now!",
-                        parse_mode="HTML"
-                    )
-            else:
-                # Fast Standard Transfer (< 50 MB): Follow the classic HTTP Bot API
-                with open(file_path, "rb") as f:
-                    if ext in (".jpg", ".jpeg", ".png", ".webp"):
-                        resp = tg("sendPhoto", data=data_dict, files={"photo": (os.path.basename(file_path), f, "image/jpeg")}, timeout=120)
-                        if not resp.ok and "IMAGE_PROCESS_FAILED" in resp.text:
-                            f.seek(0)
-                            resp = tg("sendDocument", data=data_dict, files={"document": (os.path.basename(file_path), f, "application/octet-stream")}, timeout=120)
-                    elif ext in (".mp3", ".m4a", ".wav", ".ogg") or is_audio_fallback or force_audio:
-                        clean_name = clean_media_title(title, default="Audio Track")
-                        audio_filename = format_clean_audio_filename(clean_name, ext=".mp3" if ext in (".mp3", ".m4a") else ext)
-                        data_dict["title"] = clean_name[:64]
-                        data_dict["performer"] = "Eternal Automation"
-                        resp = tg(
-                            "sendAudio",
-                            data=data_dict,
-                            files={"audio": (audio_filename, f, "audio/mpeg" if ext == ".mp3" else "audio/mp4")},
-                            timeout=120
-                        )
-                    else:
-                        clean_vname = format_clean_video_filename(title, ext=ext)
-                        data_dict["supports_streaming"] = True
-                        if v_meta.get("duration"): data_dict["duration"] = v_meta["duration"]
-                        if v_meta.get("width"): data_dict["width"] = v_meta["width"]
-                        if v_meta.get("height"): data_dict["height"] = v_meta["height"]
-                        files_payload = {"video": (clean_vname, f, "video/mp4")}
-                        thumb_fh = None
-                        if thumb_file and os.path.exists(thumb_file):
-                            try:
-                                thumb_fh = open(thumb_file, "rb")
-                                files_payload["thumb"] = ("thumb.jpg", thumb_fh, "image/jpeg")
-                            except Exception:
-                                pass
-                        try:
-                            resp = tg("sendVideo", data=data_dict, files=files_payload, timeout=120)
-                        finally:
-                            if thumb_fh:
-                                try: thumb_fh.close()
-                                except Exception: pass
-
-                if resp.ok:
-                    sent += 1
-                else:
-                    print(f"⚠️ Failed to send media to {chat_id}: {resp.status_code} {resp.text}")
-
-        # 2. Check if media qualifies for Telegram grouped album delivery (2 or more items, all < 49MB)
-        can_group = (
-            len(media_items) > 1 and
-            not force_audio and
-            all(
-                os.path.splitext(f[0])[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".mkv") and
-                not f[2] and
-                (os.path.getsize(f[0]) < 49 * 1024 * 1024 if os.path.exists(f[0]) else True)
-                for f in media_items
+        if media_items:
+            m_sent, notice_sent = deliver_media_items(
+                media_items,
+                chat_id,
+                force_audio=force_audio,
+                progress_msg_id=progress_msg_id,
+                job_id=job_id,
+                default_title=f"{platform} Media",
             )
-        )
+            sent += m_sent
 
-        if can_group:
-            chunks = [media_items[i:i + 10] for i in range(0, len(media_items), 10)]
-            for chunk in chunks:
-                if is_job_cancelled(job_id):
-                    raise DownloadCancelledException("Download cancelled by user.")
-                media_list = []
-                files_dict = {}
-                open_handles = []
-
-                for idx, (fpath, title, _) in enumerate(chunk):
-                    ext = os.path.splitext(fpath)[1].lower()
-                    mtype = "photo" if ext in (".jpg", ".jpeg", ".png", ".webp") else "video"
-                    attach_key = f"file_{idx}"
-                    fh = open(fpath, "rb")
-                    open_handles.append(fh)
-
-                    mime_type = "image/jpeg"
-                    if ext == ".png":
-                        mime_type = "image/png"
-                    elif ext == ".webp":
-                        mime_type = "image/webp"
-                    elif ext in (".mp4", ".mov", ".mkv"):
-                        mime_type = "video/mp4"
-
-                    clean_fname = format_clean_video_filename(title, ext=ext) if mtype == "video" else os.path.basename(fpath)
-                    files_dict[attach_key] = (clean_fname, fh, mime_type)
-
-                    item_obj = {"type": mtype, "media": f"attach://{attach_key}"}
-                    if idx == 0:
-                        cap = format_caption(title, fpath)
-                        if cap:
-                            item_obj["caption"] = cap
-                            item_obj["parse_mode"] = "HTML"
-                    media_list.append(item_obj)
-
-                try:
-                    if media_list:
-                        resp = tg(
-                            "sendMediaGroup",
-                            data={"chat_id": chat_id, "media": json.dumps(media_list)},
-                            files=files_dict,
-                            timeout=120
-                        )
-                        if resp.ok:
-                            sent += len(media_list)
-                        else:
-                            print(f"⚠️ sendMediaGroup failed ({resp.status_code} {resp.text}). Retrying without caption...")
-                            for item in media_list:
-                                item.pop("caption", None)
-                                item.pop("parse_mode", None)
-                            for fh in open_handles:
-                                fh.seek(0)
-
-                            resp2 = tg(
-                                "sendMediaGroup",
-                                data={"chat_id": chat_id, "media": json.dumps(media_list)},
-                                files=files_dict,
-                                timeout=120
-                            )
-                            if resp2.ok:
-                                sent += len(media_list)
-                            else:
-                                print(f"⚠️ sendMediaGroup retry failed ({resp2.status_code} {resp2.text}). Falling back to individual delivery...")
-                                for fh in open_handles:
-                                    try: fh.close()
-                                    except Exception: pass
-                                open_handles.clear()
-                                for item in chunk:
-                                    _deliver_single_item(item)
-                finally:
-                    for fh in open_handles:
-                        try: fh.close()
-                        except Exception: pass
-        else:
-            # Single item or audio media delivery
-            for item in media_items:
-                _deliver_single_item(item)
+        if sent == 0 and not notice_sent:
+            raise Exception("Telegram upload failed. Please try again.")
 
         t_up = time.time() - t_up_start
-        delete_msg(chat_id, progress_msg_id)
+        if not notice_sent:
+            delete_msg(chat_id, progress_msg_id)
         print(f"✅ [Chat {chat_id}] Delivered {sent} media file(s) in {t_down + t_up:.1f}s (Download: {t_down:.1f}s, Upload: {t_up:.1f}s)")
 
         # 📊 Update user download metrics & monthly free quota tracker
@@ -484,15 +348,15 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
                     if is_active_now and t_left > 0 and rem_mb > 0:
                         send_msg(
                             chat_id,
-                            f"🎁 <b>Free Monthly Plan:</b> You have <b>*{t_left}/10 downloads*</b> and <b>*{rem_mb} MB / 1,024 MB*</b> left this month!\n\n"
-                            f"⚡ Loved the speed? Unlock <b>*Unlimited High-Speed Access*</b> 24/7 for just ₹{SUBSCRIPTION_PRICE_INR}/month with /renew!",
+                            f"🎁 <b>Free Monthly Plan:</b> You have <b>{t_left}/10 downloads</b> and <b>{rem_mb} MB / 1,024 MB</b> left this month!\n\n"
+                            f"⚡ Loved the speed? Unlock <b>Unlimited High-Speed Access</b> 24/7 for just ₹{SUBSCRIPTION_PRICE_INR}/month with /renew!",
                             parse_mode="HTML"
                         )
                     else:
                         send_msg(
                             chat_id,
                             f"⚡ <b>You've reached your Free Monthly Limit (10 Videos or 1 GB Bandwidth)!</b>\n\n"
-                            f"To keep saving high-speed videos, music & photos 24/7 with zero ads, unlock <b>*Unlimited Access for just ₹{SUBSCRIPTION_PRICE_INR} / Month*</b>!\n\n"
+                            f"To keep saving high-speed videos, music &amp; photos 24/7 with zero ads, unlock <b>Unlimited Access for just ₹{SUBSCRIPTION_PRICE_INR} / Month</b>!\n\n"
                             f"👇 Type <code>/renew</code> to get your instant UPI payment QR code!",
                             parse_mode="HTML"
                         )
@@ -518,6 +382,8 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
         )
 
     finally:
+        if reserved_trial and user_id:
+            release_trial_slot(user_id)
         clear_job_cancelled(job_id)
         queue_manager.release_heavy_slot(job_id)
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -581,7 +447,7 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
                 chat_id,
                 f"⚡ <b>Free Plan Quota Exceeded</b>\n\n"
                 f"You've completed your 10 free downloads for this month!\n"
-                f"To download playlists (up to 30 items) with 24/7 unlimited access, unlock <b>*Premium for ₹{SUBSCRIPTION_PRICE_INR}/month*</b>!\n\n"
+                f"To download playlists (up to 30 items) with 24/7 unlimited access, unlock <b>Premium for ₹{SUBSCRIPTION_PRICE_INR}/month</b>!\n\n"
                 f"👇 Type <code>/renew</code> for your instant UPI QR code!",
                 parse_mode="HTML"
             )
@@ -594,10 +460,11 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
 
         # 2. Acquire dedicated Playlist Lane slot to protect phone server health
         def notify_pl_pos(pos):
-            update_progress(f"⏳ <b>Queued in Playlist Lane (Position #{pos})</b>\n<i>Waiting for active batch transfer to finish to keep phone server cool & fast...</i>")
-        queue_manager.acquire_playlist_slot(user_id or chat_id, job_id, notify_cb=notify_pl_pos)
+            update_progress(f"⏳ <b>Queued in Playlist Lane (Position #{pos})</b>\n<i>Waiting for active batch transfer to finish to keep phone server cool &amp; fast...</i>")
+        if queue_manager.acquire_playlist_slot(user_id or chat_id, job_id, notify_cb=notify_pl_pos) == -1:
+            raise DownloadCancelledException("Playlist download cancelled while queued.")
 
-        update_progress(f"📋 <b>Starting Playlist Delivery (0/{total_items})</b>\n📌 <i>{escape_html(pl_title[:60])}</i>\n_Stream-and-upload pipeline active..._")
+        update_progress(f"📋 <b>Starting Playlist Delivery (0/{total_items})</b>\n📌 <i>{escape_html(pl_title[:60])}</i>\n<i>Stream-and-upload pipeline active...</i>")
 
         delivered_count = 0
         for idx, entry in enumerate(entries, 1):
@@ -657,9 +524,6 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
 
                 fsize = os.path.getsize(fpath)
                 f_mb = fsize / (1024 * 1024)
-                ext = os.path.splitext(fpath)[1].lower()
-                thumb_file = generate_video_thumbnail(fpath) if ext in (".mp4", ".mov", ".mkv", ".webm") else None
-                v_meta = get_video_metadata(fpath) if ext in (".mp4", ".mov", ".mkv", ".webm") else {}
 
                 pl_pct = int(((idx - 0.5) / total_items) * 100)
                 pl_bar = '█' * (pl_pct // 10) + '░' * (10 - (pl_pct // 10))
@@ -672,64 +536,17 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
                 )
                 update_progress(delivery_text)
 
-                sent_ok = False
-                caption_text = format_caption(title or item_title, fpath, is_explicit_audio=is_aud or force_audio)
+                sent_cnt, _ = deliver_media_items(
+                    [(fpath, title or item_title, is_aud)],
+                    chat_id,
+                    force_audio=is_aud or force_audio,
+                    progress_msg_id=progress_msg_id,
+                    job_id=job_id,
+                    default_title=item_title,
+                )
 
-                # Send via MTProto if >= 50MB, else HTTP Bot API
-                if fsize >= 49 * 1024 * 1024 and mtproto_uploader.is_available():
-                    if ext in (".mp3", ".m4a", ".wav", ".ogg") or is_aud or force_audio:
-                        clean_name = clean_media_title(title or item_title, default="Audio Track")
-                        sent_ok = mtproto_uploader.send_audio_sync(
-                            chat_id, fpath, caption=caption_text or "", title=clean_name[:64],
-                            performer="Eternal Automation", progress_msg_id=progress_msg_id, tg_edit_func=edit_msg
-                        )
-                    else:
-                        sent_ok = mtproto_uploader.send_video_sync(
-                            chat_id, fpath, caption=caption_text or "",
-                            duration=v_meta.get("duration"),
-                            width=v_meta.get("width"),
-                            height=v_meta.get("height"),
-                            thumb_path=thumb_file,
-                            progress_msg_id=progress_msg_id,
-                            tg_edit_func=edit_msg
-                        )
-                else:
-                    data_dict = {"chat_id": chat_id, "parse_mode": "HTML"}
-                    if caption_text:
-                        data_dict["caption"] = caption_text
-
-                    with open(fpath, "rb") as f:
-                        if ext in (".mp3", ".m4a", ".wav", ".ogg") or is_aud or force_audio:
-                            clean_name = clean_media_title(title or item_title, default="Audio Track")
-                            audio_fname = format_clean_audio_filename(clean_name, ext=".mp3" if ext in (".mp3", ".m4a") else ext)
-                            data_dict["title"] = clean_name[:64]
-                            data_dict["performer"] = "Eternal Automation"
-                            resp = tg("sendAudio", data=data_dict, files={"audio": (audio_fname, f, "audio/mpeg" if ext == ".mp3" else "audio/mp4")}, timeout=120)
-                            sent_ok = resp.ok
-                        else:
-                            clean_vname = format_clean_video_filename(title or item_title, ext=ext)
-                            data_dict["supports_streaming"] = True
-                            if v_meta.get("duration"): data_dict["duration"] = v_meta["duration"]
-                            if v_meta.get("width"): data_dict["width"] = v_meta["width"]
-                            if v_meta.get("height"): data_dict["height"] = v_meta["height"]
-                            files_payload = {"video": (clean_vname, f, "video/mp4")}
-                            thumb_fh = None
-                            if thumb_file and os.path.exists(thumb_file):
-                                try:
-                                    thumb_fh = open(thumb_file, "rb")
-                                    files_payload["thumb"] = ("thumb.jpg", thumb_fh, "image/jpeg")
-                                except Exception:
-                                    pass
-                            try:
-                                resp = tg("sendVideo", data=data_dict, files=files_payload, timeout=120)
-                                sent_ok = resp.ok
-                            finally:
-                                if thumb_fh:
-                                    try: thumb_fh.close()
-                                    except Exception: pass
-
-                if sent_ok:
-                    delivered_count += 1
+                if sent_cnt > 0:
+                    delivered_count += sent_cnt
                     if user_id:
                         try:
                             record_user_download(user_id, fsize)
@@ -741,11 +558,6 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
                     os.remove(fpath)
                 except Exception:
                     pass
-                if thumb_file and os.path.exists(thumb_file):
-                    try:
-                        os.remove(thumb_file)
-                    except Exception:
-                        pass
 
             # Adaptive Thermal & Battery Pacing Cooldown
             cooldown = queue_manager.get_adaptive_cooldown()
@@ -778,14 +590,17 @@ def process_playlist_job(url, chat_id, user_id=None, force_audio=False, quality_
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
-def dispatch_media_request(target_url, chat_id, user_id, force_audio=False):
+def dispatch_media_request(target_url, chat_id, user_id, force_audio=False, reserved_trial=False):
     """
     Zero-blocking instant async dispatch + real-time pipeline connection.
     """
+    job_id = uuid.uuid4().hex[:10]
+    with _PENDING_LOCK:
+        _JOB_OWNERS[job_id] = (str(user_id or chat_id), time.time())
+
     def worker():
         platform = detect_platform(target_url)
         action_type = "Audio" if force_audio else "Media"
-        job_id = uuid.uuid4().hex[:10]
 
         stop_kb = json.dumps({
             "inline_keyboard": [
@@ -804,7 +619,7 @@ def dispatch_media_request(target_url, chat_id, user_id, force_audio=False):
         try:
             p_resp = send_msg(
                 chat_id,
-                f"⚡ <b>Connecting to {platform} {action_type}...</b>\n_Probing stream formats & establishing pipeline..._",
+                f"⚡ <b>Connecting to {platform} {action_type}...</b>\n<i>Probing stream formats &amp; establishing pipeline...</i>",
                 reply_markup=stop_kb,
                 parse_mode="HTML"
             )
@@ -818,13 +633,17 @@ def dispatch_media_request(target_url, chat_id, user_id, force_audio=False):
             probe_pl = probe_playlist_info(target_url)
             if probe_pl and probe_pl.get("is_playlist"):
                 req_id = uuid.uuid4().hex[:8]
-                PENDING_MEDIA_REQUESTS[req_id] = {
-                    "url": target_url.strip(),
-                    "user_id": user_id,
-                    "chat_id": chat_id,
-                    "job_id": job_id,
-                    "is_playlist": True
-                }
+                with _PENDING_LOCK:
+                    PENDING_MEDIA_REQUESTS[req_id] = {
+                        "url": target_url.strip(),
+                        "user_id": user_id,
+                        "chat_id": chat_id,
+                        "job_id": job_id,
+                        "is_playlist": True,
+                        "created_at": time.time(),
+                    }
+                if reserved_trial and user_id:
+                    release_trial_slot(user_id)
                 msg_text = (
                     f"📋 <b>Playlist Detected ({probe_pl['item_count']} items)</b>\n"
                     f"📌 <b>Title:</b> <i>{escape_html(probe_pl['title'])}</i>\n\n"
@@ -846,12 +665,17 @@ def dispatch_media_request(target_url, chat_id, user_id, force_audio=False):
             probe = probe_media_info(target_url)
             if probe and probe.get("is_large"):
                 req_id = uuid.uuid4().hex[:8]
-                PENDING_MEDIA_REQUESTS[req_id] = {
-                    "url": target_url.strip(),
-                    "user_id": user_id,
-                    "chat_id": chat_id,
-                    "job_id": job_id
-                }
+                with _PENDING_LOCK:
+                    PENDING_MEDIA_REQUESTS[req_id] = {
+                        "url": target_url.strip(),
+                        "user_id": user_id,
+                        "chat_id": chat_id,
+                        "job_id": job_id,
+                        "is_large": True,
+                        "created_at": time.time(),
+                    }
+                if reserved_trial and user_id:
+                    release_trial_slot(user_id)
                 dur_info = f"\n⏱️ <b>Duration:</b> <code>{probe['duration_str']}</code>" if probe.get("duration_str") else ""
                 msg_text = (
                     f"🎬 <b>Large Media Detected (~{probe['best_mb']} MB)</b>\n"
@@ -872,7 +696,17 @@ def dispatch_media_request(target_url, chat_id, user_id, force_audio=False):
                 return
 
         # Direct download execution with existing progress message
-        process_media_job(target_url.strip(), chat_id, user_id=user_id, force_audio=force_audio, quality_choice="best", existing_progress_msg_id=progress_msg_id, custom_job_id=job_id)
+        process_media_job(
+            target_url.strip(),
+            chat_id,
+            user_id=user_id,
+            force_audio=force_audio,
+            quality_choice="best",
+            existing_progress_msg_id=progress_msg_id,
+            custom_job_id=job_id,
+            estimated_large=False,
+            reserved_trial=reserved_trial,
+        )
 
     DOWNLOAD_EXECUTOR.submit(worker)
 
@@ -896,21 +730,21 @@ def get_users_breakdown_text(users):
         safe_nm = escape_html(nm)
 
         if rle == "owner" or str(uid) == str(OWNER_ID):
-            active_list.append(f"👑 <code>{uid}</code> — <b>*{safe_nm}*</b>\n   📥 {tot_dl} downloads{ref_suffix} · ♾️ Lifetime")
+            active_list.append(f"👑 <code>{uid}</code> — <b>{safe_nm}</b>\n   📥 {tot_dl} downloads{ref_suffix} · ♾️ Lifetime")
         elif rle == "subscriber" and act:
             exp_str = datetime.fromtimestamp(data.get("expires_at", 0)).strftime('%d %b')
-            active_list.append(f"🟢 <code>{uid}</code> — <b>*{safe_nm}*</b>\n   📥 {tot_dl} downloads{ref_suffix} · ⏳ {d_left}d left ({exp_str})")
+            active_list.append(f"🟢 <code>{uid}</code> — <b>{safe_nm}</b>\n   📥 {tot_dl} downloads{ref_suffix} · ⏳ {d_left}d left ({exp_str})")
         elif rle == "trial" and act:
             trial_used = data.get("trial_used", 0)
             bytes_used_mb = data.get("free_bytes_used", 0) // (1024 * 1024)
-            trial_list.append(f"🎁 <code>{uid}</code> — <b>*{safe_nm}*</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🎁 {t_left}/10 left ({trial_used}/10 used) · 💾 {bytes_used_mb}/1,024 MB")
+            trial_list.append(f"🎁 <code>{uid}</code> — <b>{safe_nm}</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🎁 {t_left}/10 left ({trial_used}/10 used) · 💾 {bytes_used_mb}/1,024 MB")
         else:
             if rle == "trial":
                 trial_used = data.get("trial_used", 0)
                 bytes_used_mb = data.get("free_bytes_used", 0) // (1024 * 1024)
-                expired_list.append(f"🔴 <code>{uid}</code> — <b>*{safe_nm}*</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🔴 Monthly Limit Reached ({trial_used}/10 used · {bytes_used_mb}/1,024 MB)")
+                expired_list.append(f"🔴 <code>{uid}</code> — <b>{safe_nm}</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🔴 Monthly Limit Reached ({trial_used}/10 used · {bytes_used_mb}/1,024 MB)")
             else:
-                expired_list.append(f"🔴 <code>{uid}</code> — <b>*{safe_nm}*</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🔴 Expired")
+                expired_list.append(f"🔴 <code>{uid}</code> — <b>{safe_nm}</b>\n   📥 {tot_dl} downloads{ref_suffix} · 🔴 Expired")
 
 
     lines = [f"📊 <b>Detailed Member Usage Breakdown ({len(users)} Total)</b>\n"]
@@ -935,15 +769,16 @@ def get_cookies_health_text():
 
     fb_stat = health["facebook"]
     ig_stat = health["instagram"]
+    yt_stat = health.get("youtube", {"message": "Cookie-less Multi-Client Engine Active"})
     fb_icon = "✅" if fb_stat["status"] == "active" else "⚠️"
     ig_icon = "✅" if ig_stat["status"] == "active" else "⚠️"
 
     return (
-        f"🍪 <b>Live Cookies Engine & Session Health:</b>\n\n"
+        f"🍪 <b>Live Cookies Engine &amp; Session Health:</b>\n\n"
         f"📅 <b>Last Updated:</b> <code>{age_str}</code>\n"
-        f"• 🔴 <b>YouTube:</b> ✅ <code>Visitor Tokens Active</code> ({stats['youtube']} cookies)\n"
-        f"• 📸 <b>Instagram:</b> {ig_icon} <code>{ig_stat['message']}</code> ({stats['instagram']} cookies)\n"
-        f"• 🔵 <b>Facebook:</b> {fb_icon} <code>{fb_stat['message']}</code> ({stats['facebook']} cookies)\n"
+        f"• 🔴 <b>YouTube:</b> ✅ <code>{escape_html(yt_stat['message'])}</code> ({stats['youtube']} cookies)\n"
+        f"• 📸 <b>Instagram:</b> {ig_icon} <code>{escape_html(ig_stat['message'])}</code> ({stats['instagram']} cookies)\n"
+        f"• 🔵 <b>Facebook:</b> {fb_icon} <code>{escape_html(fb_stat['message'])}</code> ({stats['facebook']} cookies)\n"
         f"• 🐦 <b>Twitter/X:</b> ✅ <code>Guest Engine Active</code> ({stats['twitter']} cookies)\n"
         f"• 📁 <b>Total Cookies:</b> <code>{stats['total']}</code>\n\n"
         f"💡 <b>To Update:</b> Simply send your new <code>cookies.txt</code> file directly as a document into this chat!"
@@ -968,14 +803,14 @@ def get_server_diagnostics_text(users):
     return (
         "🤖 <b>Eternal Automation Server Diagnostics</b>\n\n"
         "📱 Host: Samsung Galaxy M31 (Dedicated ARM64)\n"
-        f"⚡ CPU Load: <b>*{cpu_str}*</b>\n"
-        f"🧠 Memory (RAM): <b>*{ram_str}*</b>\n"
-        f"💾 Storage (Disk): <b>*{disk_str}*</b>\n"
-        f"🔋 Battery: <b>*{bat_str}*</b>\n"
-        f"🧹 Downloads Cache: <b>*{metrics.get('downloads_size_mb')} MB*</b>\n"
-        f"👥 Database Users: <b>*{len(users)}*</b> (Active: {active_count})\n"
-        f"⏱️ Bot Uptime: <b>*{metrics.get('uptime_str')}*</b>\n"
-        "🟢 Health Status: <b>*100% Operational*</b>"
+        f"⚡ CPU Load: <b>{cpu_str}</b>\n"
+        f"🧠 Memory (RAM): <b>{ram_str}</b>\n"
+        f"💾 Storage (Disk): <b>{disk_str}</b>\n"
+        f"🔋 Battery: <b>{bat_str}</b>\n"
+        f"🧹 Downloads Cache: <b>{metrics.get('downloads_size_mb')} MB</b>\n"
+        f"👥 Database Users: <b>{len(users)}</b> (Active: {active_count})\n"
+        f"⏱️ Bot Uptime: <b>{metrics.get('uptime_str')}</b>\n"
+        "🟢 Health Status: <b>100% Operational</b>"
     )
 
 
@@ -999,13 +834,13 @@ def get_revenue_analytics_text(users):
     return (
         "📊 <b>EternalAutomationBot Business Analytics</b>\n\n"
         f"💵 Plan Price: ₹{SUBSCRIPTION_PRICE_INR} / month\n"
-        f"👥 Active Paying Subscribers: <b>*{active_paying}*</b>\n"
-        f"🎁 Active Free Trial Users: <b>*{trial_active}*</b>\n"
-        f"📈 Monthly Recurring Revenue (MRR): <b>*₹{est_mrr}*</b>\n"
-        f"💰 Total Collections: <b>*₹{total_collected}*</b>\n"
-        f"📉 Expired Members: <b>*{expired_count}*</b>\n\n"
+        f"👥 Active Paying Subscribers: <b>{active_paying}</b>\n"
+        f"🎁 Active Free Trial Users: <b>{trial_active}</b>\n"
+        f"📈 Monthly Recurring Revenue (MRR): <b>₹{est_mrr}</b>\n"
+        f"💰 Total Collections: <b>₹{total_collected}</b>\n"
+        f"📉 Expired Members: <b>{expired_count}</b>\n\n"
         f"📱 Host: Samsung Galaxy M31 (Cost: ₹0/mo)\n"
-        f"⚡ Server Margin: <b>*100%*</b>"
+        f"⚡ Server Margin: <b>100%</b>"
     )
 
 
@@ -1038,7 +873,7 @@ def get_admin_dashboard_view(users=None):
         "📱 <b>Host:</b> Samsung Galaxy M31 (Dedicated ARM64 Server)\n"
         f"⏱️ <b>Uptime:</b> <code>{uptime}</code>\n"
         f"🔋 <b>Battery:</b> <code>{bat_str}</code>\n"
-        f"👥 <b>Total Members:</b> <b>*{len(users)}*</b> (Active: {active_count})\n"
+        f"👥 <b>Total Members:</b> <b>{len(users)}</b> (Active: {active_count})\n"
         "🟢 <b>Status:</b> 100% Operational\n\n"
         "👇 <b>Select an action below for instant 1-tap management:</b>"
     )
@@ -1067,10 +902,61 @@ def get_admin_dashboard_view(users=None):
 # -----------------------
 
 
+UNWANTED_CHANNEL_URL_PATTERNS = (
+    "/entertainment/",
+    "/sports/",
+    "/lifestyle/",
+    "/viral/",
+    "/trending/",
+    "/astrology/",
+    "/horoscope/",
+    "/cricket/",
+    "/bollywood/",
+    "/celebrity/",
+    "/web-stories/",
+)
+
+
+def extract_channel_post_urls(ch_post: dict) -> list:
+    """Collects URLs from plain text/caption and Telegram text_link/url entities."""
+    urls = []
+    if not isinstance(ch_post, dict):
+        return urls
+    ch_text = (ch_post.get("text") or ch_post.get("caption") or "")
+    for m in re.findall(r"https?://[^\s<>'\"]+", ch_text):
+        urls.append(m.lower())
+    for ent_key in ("entities", "caption_entities"):
+        for ent in ch_post.get(ent_key) or []:
+            if not isinstance(ent, dict):
+                continue
+            url = ent.get("url")
+            if url:
+                urls.append(str(url).lower())
+            elif ent.get("type") == "url":
+                off = int(ent.get("offset", 0) or 0)
+                length = int(ent.get("length", 0) or 0)
+                if length > 0 and off >= 0:
+                    urls.append(ch_text[off:off + length].lower())
+    return urls
+
+
+def should_delete_channel_post(ch_post: dict):
+    """Returns (True, reason) if a channel post contains blocked keywords or non-financial URLs."""
+    ch_text = (ch_post.get("text") or ch_post.get("caption") or "")
+    if "share price live updates" in ch_text.lower():
+        return True, "spam_keyword"
+    for url in extract_channel_post_urls(ch_post):
+        for pat in UNWANTED_CHANNEL_URL_PATTERNS:
+            if pat in url:
+                return True, f"unwanted_url:{pat.strip('/')}"
+    return False, ""
+
+
 def run_bot_cycle(last_update_id=0):
     """Executes a 30s long-polling cycle, processing messages, callbacks, and media downloads."""
+    _prune_runtime_maps()
     try:
-        resp = TG_SESSION.get(
+        resp = get_polling_session().get(
             f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
             params={"offset": last_update_id + 1, "timeout": 30},
             timeout=35
@@ -1078,8 +964,10 @@ def run_bot_cycle(last_update_id=0):
         if resp.status_code != 200:
             return last_update_id
         updates = resp.json().get("result", [])
+    except requests.exceptions.ReadTimeout:
+        return last_update_id
     except Exception as e:
-        print(f"⚠️ getUpdates error: {e}")
+        print(f"⚠️ getUpdates error: {sanitize_error(e)}")
         time.sleep(1)
         return last_update_id
 
@@ -1100,13 +988,18 @@ def run_bot_cycle(last_update_id=0):
             ch_chat_id = ch_post.get("chat", {}).get("id")
             ch_msg_id = ch_post.get("message_id")
             
-            # 0a. Spam Keyword Moderation
-            if "share price live updates" in ch_text.lower():
+            # 0a. Spam Keyword & Non-Financial URL Moderation (including text_link entities)
+            delete_flag, delete_reason = should_delete_channel_post(ch_post)
+            if delete_flag:
                 delete_msg(ch_chat_id, ch_msg_id)
-                print(f"🗑️ [SPAM DELETED] Deleted matching channel post (msg_id: {ch_msg_id}): {ch_text[:40]}...")
+                print(f"🗑️ [SPAM DELETED:{delete_reason}] Deleted channel post (msg_id: {ch_msg_id}): {ch_text[:40]}...")
                 continue
 
             # 0b. Real-Time Duplicate Headline Moderation
+            # Whitelist official Sentinel intelligence, Macro Policy, and Long-Term Wealth cards
+            if any(tag in ch_text for tag in ("#LONG_TERM_VIEW", "#MACRO_POLICY_RADAR", "#DAILY_MARKET_PULSE", "SENTINEL")):
+                continue
+
             if ch_text and check_and_record_channel_post(ch_chat_id, ch_msg_id, ch_text):
                 delete_msg(ch_chat_id, ch_msg_id)
                 print(f"🗑️ [DUPLICATE DELETED] Removed duplicate channel post (msg_id: {ch_msg_id}): {ch_text[:60]}...")
@@ -1156,9 +1049,9 @@ def run_bot_cycle(last_update_id=0):
 
                 send_msg(
                     target_uid,
-                    f"🎉 <b>Payment Approved & Subscription Active!</b>\n\n"
-                    f"💎 Plan: <b>*₹{SUBSCRIPTION_PRICE_INR} / {days} Days Unlimited HD Access*</b>\n"
-                    f"📅 Valid until: <b>*{exp_date_str}*</b>\n\n"
+                    f"🎉 <b>Payment Approved &amp; Subscription Active!</b>\n\n"
+                    f"💎 Plan: <b>₹{SUBSCRIPTION_PRICE_INR} / {days} Days Unlimited HD Access</b>\n"
+                    f"📅 Valid until: <b>{exp_date_str}</b>\n\n"
                     f"🚀 Paste any link from YouTube, Instagram, Facebook, TikTok, Pinterest, or X to start downloading!",
                     parse_mode="HTML"
                 )
@@ -1230,20 +1123,34 @@ def run_bot_cycle(last_update_id=0):
                 parts = cb_data.split(":", 2)
                 choice = parts[1]
                 req_id = parts[2]
+
+                with _PENDING_LOCK:
+                    req_peek = PENDING_MEDIA_REQUESTS.get(req_id)
+                if req_peek and cb_user_id != str(req_peek.get("user_id")) and cb_user_id != str(OWNER_ID):
+                    tg("answerCallbackQuery", data={"callback_query_id": cb_id, "text": "⛔ Only the requester can choose quality.", "show_alert": True})
+                    continue
+
                 tg("answerCallbackQuery", data={"callback_query_id": cb_id})
 
                 if choice == "cancel":
-                    PENDING_MEDIA_REQUESTS.pop(req_id, None)
+                    with _PENDING_LOCK:
+                        PENDING_MEDIA_REQUESTS.pop(req_id, None)
                     edit_msg(cb_chat_id, cb_msg_id, "❌ <b>Download Request Cancelled.</b>", parse_mode="HTML")
                     continue
 
-                req = PENDING_MEDIA_REQUESTS.pop(req_id, None)
+                with _PENDING_LOCK:
+                    req = PENDING_MEDIA_REQUESTS.pop(req_id, None)
                 if not req:
                     edit_msg(cb_chat_id, cb_msg_id, "⚠️ <i>This download request has expired. Please paste the link again.</i>", parse_mode="HTML")
                     continue
 
-                label = "Highest Quality (Full HD)" if choice == "best" else ("Balanced Quality (<50MB)" if choice == "balanced" else "MP3 Audio")
-                edit_msg(cb_chat_id, cb_msg_id, f"⚡ <b>Processing in {label}...</b>\n_Connecting to dedicated pipeline..._", parse_mode="HTML")
+                reserved = reserve_trial_slot(req["user_id"])
+                if not reserved:
+                    edit_msg(cb_chat_id, cb_msg_id, "🔴 <b>Monthly free trial limit reached.</b>\nType <code>/renew</code> to continue!", parse_mode="HTML")
+                    continue
+
+                label = "Highest Quality (Full HD)" if choice == "best" else ("Balanced Quality (&lt;50MB)" if choice == "balanced" else "MP3 Audio")
+                edit_msg(cb_chat_id, cb_msg_id, f"⚡ <b>Processing in {label}...</b>\n<i>Connecting to dedicated pipeline...</i>", parse_mode="HTML")
                 DOWNLOAD_EXECUTOR.submit(
                     process_media_job,
                     req["url"],
@@ -1252,26 +1159,37 @@ def run_bot_cycle(last_update_id=0):
                     force_audio=(choice == "audio"),
                     quality_choice=choice,
                     existing_progress_msg_id=cb_msg_id,
-                    custom_job_id=req.get("job_id")
+                    custom_job_id=req.get("job_id"),
+                    estimated_large=bool(req.get("is_large") and choice == "best"),
+                    reserved_trial=reserved,
                 )
             elif cb_data.startswith("pl:"):
                 parts = cb_data.split(":", 2)
                 choice = parts[1]
                 req_id = parts[2]
+
+                with _PENDING_LOCK:
+                    req_peek = PENDING_MEDIA_REQUESTS.get(req_id)
+                if req_peek and cb_user_id != str(req_peek.get("user_id")) and cb_user_id != str(OWNER_ID):
+                    tg("answerCallbackQuery", data={"callback_query_id": cb_id, "text": "⛔ Only the requester can start this playlist.", "show_alert": True})
+                    continue
+
                 tg("answerCallbackQuery", data={"callback_query_id": cb_id})
 
                 if choice == "cancel":
-                    PENDING_MEDIA_REQUESTS.pop(req_id, None)
+                    with _PENDING_LOCK:
+                        PENDING_MEDIA_REQUESTS.pop(req_id, None)
                     edit_msg(cb_chat_id, cb_msg_id, "❌ <b>Playlist Download Cancelled.</b>", parse_mode="HTML")
                     continue
 
-                req = PENDING_MEDIA_REQUESTS.pop(req_id, None)
+                with _PENDING_LOCK:
+                    req = PENDING_MEDIA_REQUESTS.pop(req_id, None)
                 if not req:
                     edit_msg(cb_chat_id, cb_msg_id, "⚠️ <i>This request has expired. Please send the link again.</i>", parse_mode="HTML")
                     continue
 
                 mode_label = "High-Definition Video (MP4)" if choice == "video" else "High-Quality MP3 Audio"
-                edit_msg(cb_chat_id, cb_msg_id, f"📋 <b>Processing Playlist ({mode_label})...</b>\n_Connecting stream-and-upload pipeline..._", parse_mode="HTML")
+                edit_msg(cb_chat_id, cb_msg_id, f"📋 <b>Processing Playlist ({mode_label})...</b>\n<i>Connecting stream-and-upload pipeline...</i>", parse_mode="HTML")
                 DOWNLOAD_EXECUTOR.submit(
                     process_playlist_job,
                     req["url"],
@@ -1291,14 +1209,17 @@ def run_bot_cycle(last_update_id=0):
                     continue
 
                 job_id = raw_job_id
+                with _PENDING_LOCK:
+                    owner_entry = _JOB_OWNERS.get(job_id)
+                if owner_entry and cb_user_id != str(owner_entry[0]) and cb_user_id != str(OWNER_ID):
+                    tg("answerCallbackQuery", data={"callback_query_id": cb_id, "text": "⛔ Only the requester can stop this job.", "show_alert": True})
+                    continue
+
                 mark_job_cancelled(job_id)
                 queue_manager.release_heavy_slot(job_id)
                 queue_manager.release_playlist_slot(job_id)
 
                 tg("answerCallbackQuery", data={"callback_query_id": cb_id, "text": "🛑 Download stopped."})
-                job_dir = os.path.join(DOWNLOADS_DIR, f"job_{job_id}")
-                if os.path.abspath(job_dir).startswith(os.path.abspath(DOWNLOADS_DIR) + os.sep):
-                    shutil.rmtree(job_dir, ignore_errors=True)
                 edit_msg(cb_chat_id, cb_msg_id, "🛑 <b>Download Cancelled</b>\n\n<i>Your download request was stopped as requested.</i>", parse_mode="HTML")
                 continue
 
@@ -1307,7 +1228,7 @@ def run_bot_cycle(last_update_id=0):
                 send_msg(
                     cb_chat_id,
                     f"💬 <b>Need Help?</b>\n\n"
-                    f"Type <code>/support <your message></code> right here to message the Admin directly!\n"
+                    f"Type <code>/support &lt;your message&gt;</code> right here to message the Admin directly!\n"
                     f"Or message Admin on Telegram: {ADMIN_HANDLE}",
                     parse_mode="HTML"
                 )
@@ -1342,8 +1263,10 @@ def run_bot_cycle(last_update_id=0):
                     continue
 
                 elif cb_data == "adm_cookies":
-                    txt = get_cookies_health_text()
-                    edit_msg(cb_chat_id, cb_msg_id, txt, reply_markup=back_kb, parse_mode="HTML")
+                    def _adm_cookies_worker(c_id=cb_chat_id, m_id=cb_msg_id, kb=back_kb):
+                        txt = get_cookies_health_text()
+                        edit_msg(c_id, m_id, txt, reply_markup=kb, parse_mode="HTML")
+                    DOWNLOAD_EXECUTOR.submit(_adm_cookies_worker)
                     continue
 
                 elif cb_data == "adm_banned":
@@ -1457,7 +1380,8 @@ def run_bot_cycle(last_update_id=0):
                                         parse_mode="HTML"
                                     )
                         except Exception as ce:
-                            print(f"⚠️ Error downloading cookie file: {ce}")
+                            print(f"⚠️ Error downloading cookie file: {sanitize_error(ce)}")
+                continue
             elif ("user" in fname or "backup" in fname) and fname.endswith(".json"):
                 # Database restore from Owner document upload
                 file_id = doc.get("file_id")
@@ -1493,9 +1417,18 @@ def run_bot_cycle(last_update_id=0):
         # -----------------------
         # 4. PAYMENT SCREENSHOT ROUTING (EARLY RENEWAL & TRIAL USERS)
         # -----------------------
-        if has_photo or has_document:
-            # Forward payment screenshot to Admin with inline approval buttons
+        if (has_photo or has_document) and user_id != OWNER_ID:
+            now_ss = time.time()
+            with _RATE_LOCK:
+                ss_hist = [t for t in _SCREENSHOT_HISTORY.get(user_id, []) if now_ss - t < 600]
+                if len(ss_hist) >= 3:
+                    _SCREENSHOT_HISTORY[user_id] = ss_hist
+                    send_msg(chat_id, "⚠️ <b>Please wait</b> before sending more payment screenshots.", parse_mode="HTML")
+                    continue
+                ss_hist.append(now_ss)
+                _SCREENSHOT_HISTORY[user_id] = ss_hist
 
+            # Forward payment screenshot to Admin with inline approval buttons
             file_id = message["photo"][-1]["file_id"] if has_photo else message["document"]["file_id"]
             admin_caption = (
                 "💳 <b>New Payment Screenshot Received!</b>\n\n"
@@ -1503,7 +1436,7 @@ def run_bot_cycle(last_update_id=0):
                 f"🆔 User ID: <code>{user_id}</code>\n"
                 f"💎 Current Status: <b>{user_role.capitalize()}</b> ({days_left}d left)\n"
                 f"📅 Submitted: {datetime.now().strftime('%d %b %Y, %I:%M %p')}\n\n"
-                "👇 <b>Tap below to Approve or Reject:</b>",
+                "👇 <b>Tap below to Approve or Reject:</b>"
             )
             approval_keyboard = json.dumps({
                 "inline_keyboard": [
@@ -1524,7 +1457,7 @@ def run_bot_cycle(last_update_id=0):
                     data={
                         "chat_id": OWNER_ID,
                         "photo": file_id,
-                        "caption": admin_caption[0],
+                        "caption": admin_caption,
                         "parse_mode": "HTML",
                         "reply_markup": approval_keyboard
                     }
@@ -1535,7 +1468,7 @@ def run_bot_cycle(last_update_id=0):
                     data={
                         "chat_id": OWNER_ID,
                         "document": file_id,
-                        "caption": admin_caption[0],
+                        "caption": admin_caption,
                         "parse_mode": "HTML",
                         "reply_markup": approval_keyboard
                     }
@@ -1602,7 +1535,7 @@ def run_bot_cycle(last_update_id=0):
                         chat_id,
                         "👋 <b>Spotify DRM Notice</b>\n\n"
                         "Spotify tracks are DRM-encrypted and cannot be downloaded directly.\n\n"
-                        "💡 <b>Tip:</b> Search the song title on <b>*YouTube or SoundCloud*</b> and paste the link here for instant MP3 delivery!",
+                        "💡 <b>Tip:</b> Search the song title on <b>YouTube or SoundCloud</b> and paste the link here for instant MP3 delivery!",
                         parse_mode="HTML"
                     )
                     continue
@@ -1615,7 +1548,7 @@ def run_bot_cycle(last_update_id=0):
                     qr_url, upi_address = get_upi_qr_url(user_id, SUBSCRIPTION_PRICE_INR)
                     caption = (
                         f"🔒 <b>Access Expired / Monthly Limit Reached</b>\n\n"
-                        f"Unlock <b>*Unlimited High-Speed Access for ₹{SUBSCRIPTION_PRICE_INR}/Month*</b>:\n"
+                        f"Unlock <b>Unlimited High-Speed Access for ₹{SUBSCRIPTION_PRICE_INR}/Month</b>:\n"
                         f"💳 Pay to UPI: <code>{upi_address}</code> <b>(Tap to copy)</b>\n\n"
                         f"👇 After paying, send screenshot here for instant activation!"
                     )
@@ -1638,29 +1571,44 @@ def run_bot_cycle(last_update_id=0):
                             chat_id,
                             f"⚠️ <b>Hourly Download Limit Reached</b>\n\n"
                             f"You have reached the maximum threshold of {MAX_DOWNLOADS_PER_HOUR} downloads per hour.\n"
-                            f"⏳ Please wait <b>*{wait_mins} minute(s)*</b> before requesting more downloads.",
+                            f"⏳ Please wait <b>{wait_mins} minute(s)</b> before requesting more downloads.",
                             parse_mode="HTML"
                         )
                     continue
                 else:
+                    reserved = reserve_trial_slot(user_id)
+                    if not reserved:
+                        qr_url, upi_address = get_upi_qr_url(user_id, SUBSCRIPTION_PRICE_INR)
+                        send_photo_url(
+                            chat_id,
+                            qr_url,
+                            caption=(
+                                f"🔒 <b>Monthly Free Limit Reached (10 Downloads / 1 GB)</b>\n\n"
+                                f"Unlock <b>Unlimited High-Speed Access for ₹{SUBSCRIPTION_PRICE_INR}/Month</b>:\n"
+                                f"💳 Pay to UPI: <code>{upi_address}</code> <b>(Tap to copy)</b>"
+                            ),
+                            parse_mode="HTML",
+                        )
+                        continue
                     print(f"🎵 Dispatching audio extraction task for {target_url[:60]}")
-                    dispatch_media_request(target_url, chat_id, user_id=user_id, force_audio=True)
+                    dispatch_media_request(target_url, chat_id, user_id=user_id, force_audio=True, reserved_trial=reserved)
                     continue
 
 
 
         elif text in ("/whoami", "/myplan", "whoami", "plan"):
             tot_dl = users.get(user_id, {}).get("total_downloads", 0)
+            safe_uname = escape_html(user_name)
             if user_role == "owner":
-                reply = f"👑 <b>Account:</b> Owner\n🆔 User ID: <code>{user_id}</code>\n📥 Total Downloads: <b>*{tot_dl}*</b>\n⚡ Access: ♾️ Lifetime"
+                reply = f"👑 <b>Account:</b> Owner\n🆔 User ID: <code>{user_id}</code>\n📥 Total Downloads: <b>{tot_dl}</b>\n⚡ Access: ♾️ Lifetime"
             elif user_role == "subscriber" and is_active:
                 exp_ts = users[user_id].get("expires_at", 0)
                 exp_date = datetime.fromtimestamp(exp_ts).strftime('%d %b %Y')
-                reply = f"💎 <b>Account:</b> Active Subscriber\n👤 Name: {user_name}\n⏳ Days Remaining: <b>*{days_left} Days*</b> (Valid until {exp_date})\n📥 Downloads: <b>*{tot_dl}*</b>"
+                reply = f"💎 <b>Account:</b> Active Subscriber\n👤 Name: {safe_uname}\n⏳ Days Remaining: <b>{days_left} Days</b> (Valid until {exp_date})\n📥 Downloads: <b>{tot_dl}</b>"
             elif user_role == "trial" and is_active:
                 u_entry = users.get(user_id, {})
                 used_mb = u_entry.get("free_bytes_used", 0) // (1024 * 1024)
-                reply = f"🎁 <b>Account:</b> Free Plan Member\n👤 Name: {user_name}\n🎁 Downloads Left: <b>*{trials_left} of 10 this month*</b>\n💾 Bandwidth Used: <b>*{used_mb} MB / 1,024 MB (1 GB)*</b>\n\nType <code>/renew</code> to unlock Unlimited 4GB HD Access for ₹20/mo!"
+                reply = f"🎁 <b>Account:</b> Free Plan Member\n👤 Name: {safe_uname}\n🎁 Downloads Left: <b>{trials_left} of 10 this month</b>\n💾 Bandwidth Used: <b>{used_mb} MB / 1,024 MB (1 GB)</b>\n\nType <code>/renew</code> to unlock Unlimited 4GB HD Access for ₹20/mo!"
             else:
                 reply = f"🔴 <b>Account:</b> Inactive / Monthly Limit Reached\nType <code>/renew</code> to activate Unlimited Access for ₹{SUBSCRIPTION_PRICE_INR}/month."
 
@@ -1674,34 +1622,35 @@ def run_bot_cycle(last_update_id=0):
 
 
             reply = (
-                "📊 <b>Your Usage & Download Statistics</b>\n\n"
-                f"👤 Member: <b>*{escape_html(user_name)}*</b>\n"
+                "📊 <b>Your Usage &amp; Download Statistics</b>\n\n"
+                f"👤 Member: <b>{escape_html(user_name)}</b>\n"
                 f"🆔 User ID: <code>{user_id}</code>\n"
-                f"💎 Status: <b>*{status_txt}*</b>\n"
-                f"📥 Total Downloads Completed: <b>*{tot_dl}*</b>\n"
-                f"👥 Friends Referred: <b>*{ref_cnt}*</b>\n"
-                f"🎉 Referral Bonus Earned: <b>*+{bonus_days} Free Days*</b>"
+                f"💎 Status: <b>{status_txt}</b>\n"
+                f"📥 Total Downloads Completed: <b>{tot_dl}</b>\n"
+                f"👥 Friends Referred: <b>{ref_cnt}</b>\n"
+                f"🎉 Referral Bonus Earned: <b>+{bonus_days} Free Days</b>"
             )
 
         elif text in ("/refer", "/referral", "refer", "referral"):
             u_info = users.get(user_id, {})
             ref_cnt = u_info.get("referral_count", 0)
             bonus_days = ref_cnt * 7
+            bot_uname = get_bot_username()
 
             reply = (
                 "🎁 <b>Eternal Automation Referral Program</b>\n\n"
-                "Invite friends and earn <b>*7 Days of Free Unlimited Access*</b> for every friend who subscribes!\n\n"
+                "Invite friends and earn <b>7 Days of Free Unlimited Access</b> for every friend who subscribes!\n\n"
                 "🔗 <b>Your Personal Referral Link:</b>\n"
-                f"<code>https://t.me/EternalAutomationBot?start=ref_{user_id}</code> <b>(Tap to copy)</b>\n\n"
-                f"👥 Friends Referred: <b>*{ref_cnt}*</b>\n"
-                f"🎉 Total Bonus Earned: <b>*{bonus_days} Days Free*</b>"
+                f"<code>https://t.me/{escape_html(bot_uname)}?start=ref_{user_id}</code> <b>(Tap to copy)</b>\n\n"
+                f"👥 Friends Referred: <b>{ref_cnt}</b>\n"
+                f"🎉 Total Bonus Earned: <b>{bonus_days} Days Free</b>"
             )
 
         elif text in ("💳 upgrade / renew", "upgrade", "renew", "/renew", "/upgrade"):
             qr_url, upi_address = get_upi_qr_url(user_id, SUBSCRIPTION_PRICE_INR)
             renew_caption = (
                 "💳 <b>Subscription Renewal / Upgrade</b>\n\n"
-                f"💎 Plan: <b>*₹{SUBSCRIPTION_PRICE_INR} / 30 Days Unlimited Access*</b>\n"
+                f"💎 Plan: <b>₹{SUBSCRIPTION_PRICE_INR} / 30 Days Unlimited Access</b>\n"
                 f"• ⚡ Unlimited HD Downloads\n"
                 f"• 🚀 2-Second Instant Delivery\n"
                 f"• 📱 YouTube, Instagram, Facebook, TikTok, Pinterest, X\n\n"
@@ -1724,16 +1673,16 @@ def run_bot_cycle(last_update_id=0):
         elif text.startswith(("/support ", "/msg ", "/contact ")):
             query_msg = original_text.split(None, 1)[1].strip()
             if not query_msg:
-                reply = "ℹ️ <b>Usage:</b> <code>/support <your question or message></code>"
+                reply = "ℹ️ <b>Usage:</b> <code>/support &lt;your question or message&gt;</code>"
             else:
                 admin_notif = (
                     "📩 <b>New Customer Support Message!</b>\n\n"
-                    f"👤 From: <b>*{escape_html(user_name)}*</b> (@{escape_html(username)})\n"
+                    f"👤 From: <b>{escape_html(user_name)}</b> (@{escape_html(username)})\n"
                     f"🆔 User ID: <code>{user_id}</code>\n"
                     f"📅 Date: {datetime.now().strftime('%d %b %Y, %I:%M %p')}\n\n"
                     f"💬 <b>User Message:</b>\n\"{escape_html(query_msg)}\"\n\n"
                     "👇 <b>To reply, use:</b>\n"
-                    f"<code>/reply {user_id} <your message></code>"
+                    f"<code>/reply {user_id} &lt;your message&gt;</code>"
                 )
                 admin_kb = json.dumps({
                     "inline_keyboard": [
@@ -1755,7 +1704,7 @@ def run_bot_cycle(last_update_id=0):
                     user_notif = (
                         "👑 <b>Customer Support Reply:</b>\n\n"
                         f"{escape_html(admin_resp)}\n\n"
-                        "💬 <i>If you have more questions, reply anytime using</i> <code>/support <message></code>"
+                        "💬 <i>If you have more questions, reply anytime using</i> <code>/support &lt;message&gt;</code>"
                     )
                     send_msg(target_uid, user_notif, parse_mode="HTML")
                     reply = f"✅ Reply sent to User <code>{target_uid}</code>!"
@@ -1787,13 +1736,15 @@ def run_bot_cycle(last_update_id=0):
                 )
 
         elif text in ("/cookies", "/getcookies", "/cookie", "cookies", "/cookiehealth", "/checkcookies") and user_role == "owner":
-            target_cookie_path = os.path.join(os.path.dirname(__file__), "cookies.txt")
-            reply_text = get_cookies_health_text()
-            if os.path.exists(target_cookie_path) and os.path.getsize(target_cookie_path) > 0:
-                with open(target_cookie_path, "rb") as cf:
-                    tg("sendDocument", data={"chat_id": chat_id, "caption": reply_text, "parse_mode": "HTML"}, files={"document": ("cookies.txt", cf, "text/plain")})
-            else:
-                send_msg(chat_id, reply_text, parse_mode="HTML")
+            def _cmd_cookies_worker(c_id=chat_id):
+                target_cookie_path = os.path.join(os.path.dirname(__file__), "cookies.txt")
+                reply_text = get_cookies_health_text()
+                if os.path.exists(target_cookie_path) and os.path.getsize(target_cookie_path) > 0:
+                    with open(target_cookie_path, "rb") as cf:
+                        tg("sendDocument", data={"chat_id": c_id, "caption": reply_text, "parse_mode": "HTML"}, files={"document": ("cookies.txt", cf, "text/plain")})
+                else:
+                    send_msg(c_id, reply_text, parse_mode="HTML")
+            DOWNLOAD_EXECUTOR.submit(_cmd_cookies_worker)
             continue
 
 
@@ -1863,24 +1814,30 @@ def run_bot_cycle(last_update_id=0):
                     reply = "ℹ️ <b>Usage:</b> <code>/broadcast &lt;your announcement message&gt;</code>"
                 else:
                     send_msg(chat_id, "📢 <b>Starting broadcast to all registered members...</b>", parse_mode="HTML")
-                    success_cnt = 0
-                    fail_cnt = 0
-                    for target_uid in list(users.keys()):
-                        try:
-                            res = send_msg(target_uid, f"📢 <b>Announcement from Admin:</b>\n\n{escape_html(broadcast_content)}", parse_mode="HTML")
-                            if res.ok: success_cnt += 1
-                            else: fail_cnt += 1
-                            time.sleep(0.05)
-                        except Exception:
-                            fail_cnt += 1
-
-
-                    reply = (
-                        f"✅ <b>Broadcast Finished!</b>\n\n"
-                        f"📤 Successfully Delivered: <b>*{success_cnt}*</b>\n"
-                        f"⚠️ Failed / Blocked: <b>*{fail_cnt}*</b>\n"
-                        f"👥 Total Targeted: <b>*{len(users)}*</b>"
-                    )
+                    target_uids = list(users.keys())
+                    def _broadcast_worker(c_id=chat_id, content=broadcast_content, uids=target_uids):
+                        success_cnt = 0
+                        fail_cnt = 0
+                        for target_uid in uids:
+                            try:
+                                res = send_msg(target_uid, f"📢 <b>Announcement from Admin:</b>\n\n{escape_html(content)}", parse_mode="HTML")
+                                if res.ok:
+                                    success_cnt += 1
+                                else:
+                                    fail_cnt += 1
+                                time.sleep(0.05)
+                            except Exception:
+                                fail_cnt += 1
+                        send_msg(
+                            c_id,
+                            f"✅ <b>Broadcast Finished!</b>\n\n"
+                            f"📤 Successfully Delivered: <b>{success_cnt}</b>\n"
+                            f"⚠️ Failed / Blocked: <b>{fail_cnt}</b>\n"
+                            f"👥 Total Targeted: <b>{len(uids)}</b>",
+                            parse_mode="HTML",
+                        )
+                    DOWNLOAD_EXECUTOR.submit(_broadcast_worker)
+                    continue
 
         elif text in ("/backup", "backup"):
             if user_role != "owner":
@@ -1914,7 +1871,7 @@ def run_bot_cycle(last_update_id=0):
 
                         reply = (
                             f"✅ <b>Subscription Activated!</b>\n\n"
-                            f"👤 Member: {added_user.get('name')}\n"
+                            f"👤 Member: {escape_html(added_user.get('name'))}\n"
                             f"🆔 User ID: <code>{target_id}</code>\n"
                             f"⏳ Duration: {days} Days\n"
                             f"📅 Expiry Date: {exp_date_str}"
@@ -1922,7 +1879,7 @@ def run_bot_cycle(last_update_id=0):
                         send_msg(
                             target_id,
                             f"🎉 <b>Your Subscription is Active!</b>\n\n"
-                            f"💎 You now have <b>*{days} Days*</b> of Unlimited High-Speed HD Downloads!\n"
+                            f"💎 You now have <b>{days} Days</b> of Unlimited High-Speed HD Downloads!\n"
                             f"📅 Valid until: {exp_date_str}\n\n"
                             f"Send any link from YouTube, Instagram, Facebook, or TikTok to start downloading!"
                         )
@@ -1943,7 +1900,7 @@ def run_bot_cycle(last_update_id=0):
                     elif del_id in users:
                         del_info = users.pop(del_id)
                         save_users(users)
-                        reply = f"🗑️ <b>Subscriber Removed:</b>\n👤 Name: {del_info.get('name')}\n🆔 ID: <code>{del_id}</code>"
+                        reply = f"🗑️ <b>Subscriber Removed:</b>\n👤 Name: {escape_html(del_info.get('name'))}\n🆔 ID: <code>{del_id}</code>"
                     else:
                         reply = f"❓ User ID <code>{del_id}</code> was not found in database."
                 else:
@@ -2091,8 +2048,23 @@ def run_bot_cycle(last_update_id=0):
                         break
 
 
+                    reserved = reserve_trial_slot(user_id)
+                    if not reserved:
+                        qr_url, upi_address = get_upi_qr_url(user_id, SUBSCRIPTION_PRICE_INR)
+                        caption = (
+                            f"⚡ <b>Free Monthly Limit Reached (10 Videos / 1 GB)!</b>\n\n"
+                            f"You have reached your 10 free downloads or 1 GB quota for this month. To enjoy uninterrupted, unlimited 4GB Full HD downloads 24/7, unlock <b>Unlimited Access for just ₹{SUBSCRIPTION_PRICE_INR} / Month</b>!\n\n"
+                            f"📱 <b>Pay ₹{SUBSCRIPTION_PRICE_INR} via UPI:</b>\n"
+                            f"💳 UPI ID: <code>{upi_address}</code> <b>(Tap to copy)</b>\n"
+                            f"👤 Your ID: <code>{user_id}</code> <b>(Tap to copy)</b>\n\n"
+                            f"👇 <b>After paying, send your payment screenshot here for instant activation!</b>"
+                        )
+                        send_photo_url(chat_id, qr_url, caption=caption, parse_mode="HTML")
+                        valid_count += 1
+                        break
+
                     print(f"🚀 Dispatching interactive download task for {target_url[:60]}")
-                    dispatch_media_request(target_url.strip(), chat_id, user_id=user_id, force_audio=False)
+                    dispatch_media_request(target_url.strip(), chat_id, user_id=user_id, force_audio=False, reserved_trial=reserved)
                     valid_count += 1
 
 

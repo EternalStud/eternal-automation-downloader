@@ -22,7 +22,7 @@ except ImportError:
     RPCError = Exception
     HAS_PYROGRAM = False
 
-from config import BOT_TOKEN, API_ID, API_HASH, USER_SESSION_STRING, OWNER_ID
+from config import BOT_TOKEN, API_ID, API_HASH, USER_SESSION_STRING, OWNER_ID, ADMIN_HANDLE
 
 
 log = logging.getLogger('mtproto_uploader')
@@ -35,7 +35,6 @@ class MTProtoUploader:
         self._user_client = None
         self._is_premium = False
         self._ready = threading.Event()
-        self._heavy_lock = asyncio.Lock()  # Serializes heavy uploads to 1 at a time
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -56,23 +55,28 @@ class MTProtoUploader:
         # 1. Initialize Bot Client (up to 2GB support)
         # Using in_memory=True eliminates SQLite file locking issues on Termux/mobile hosts
         if API_ID and API_HASH and BOT_TOKEN:
-            try:
-                self._bot_client = Client(
-                    'bot_mtproto',
-                    api_id=API_ID,
-                    api_hash=API_HASH,
-                    bot_token=BOT_TOKEN,
-                    in_memory=True,
-                )
-                await self._bot_client.start()
-                print('🤖 MTProto Bot Client connected successfully (up to 2GB support).')
-            except FloodWait as fw:
-                wait_sec = int(fw.value) + 2
-                print(f'⏳ Telegram MTProto FloodWait: auto-retrying in {wait_sec}s...')
-                self._bot_client = None
-            except Exception as e:
-                print(f'⚠️ Warning initializing MTProto Bot Client: {e}')
-                self._bot_client = None
+            for attempt in range(2):
+                try:
+                    self._bot_client = Client(
+                        'bot_mtproto',
+                        api_id=API_ID,
+                        api_hash=API_HASH,
+                        bot_token=BOT_TOKEN,
+                        in_memory=True,
+                    )
+                    await self._bot_client.start()
+                    print('🤖 MTProto Bot Client connected successfully (up to 2GB support).')
+                    break
+                except FloodWait as fw:
+                    wait_sec = min(int(getattr(fw, 'value', 5)) + 2, 60)
+                    print(f'⏳ Telegram MTProto FloodWait: retrying in {wait_sec}s (attempt {attempt + 1}/2)...')
+                    self._bot_client = None
+                    if attempt == 0:
+                        await asyncio.sleep(wait_sec)
+                except Exception as e:
+                    print(f'⚠️ Warning initializing MTProto Bot Client: {e}')
+                    self._bot_client = None
+                    break
         else:
             print('ℹ️ MTProto Bot Client not configured (missing API_ID, API_HASH, or BOT_TOKEN).')
 
@@ -177,7 +181,7 @@ class MTProtoUploader:
         )
         return future.result(timeout=1800)
 
-    async def _send_video_async(self, chat_id: int, file_path: str, caption: str, duration: int, width: int, height: int, thumb_path: str, progress_msg_id: int, tg_edit_func) -> bool:
+    async def _send_video_async(self, chat_id: int, file_path: str, caption: str, duration: int, width: int, height: int, thumb_path: str, progress_msg_id: int, tg_edit_func, _retry: int = 0) -> bool:
         client, exceeds_limit = self._select_client(file_path)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
@@ -233,9 +237,13 @@ class MTProtoUploader:
             )
             return True
         except FloodWait as fw:
-            log.warning('FloodWait encountered: %ds', fw.value)
-            await asyncio.sleep(fw.value + 1)
-            return await self._send_video_async(chat_id, file_path, caption, duration, width, height, thumb_path, progress_msg_id, tg_edit_func)
+            if _retry >= 3:
+                log.error('MTProto send_video aborted after %d FloodWait retries', _retry)
+                return False
+            wait_sec = min(int(getattr(fw, 'value', 5)) + 1, 120)
+            log.warning('FloodWait encountered: %ds (retry %d/3)', wait_sec, _retry + 1)
+            await asyncio.sleep(wait_sec)
+            return await self._send_video_async(chat_id, file_path, caption, duration, width, height, thumb_path, progress_msg_id, tg_edit_func, _retry=_retry + 1)
         except Exception as e:
             import traceback
             print(f"❌ MTProto send_video error: {e}")
@@ -243,7 +251,7 @@ class MTProtoUploader:
             log.error('MTProto send_video error: %s', e)
             return False
 
-    async def _send_audio_async(self, chat_id: int, file_path: str, caption: str, title: str, performer: str, duration: int, thumb_path: str, progress_msg_id: int = None, tg_edit_func = None) -> bool:
+    async def _send_audio_async(self, chat_id: int, file_path: str, caption: str, title: str, performer: str, duration: int, thumb_path: str, progress_msg_id: int = None, tg_edit_func = None, _retry: int = 0) -> bool:
         client, exceeds_limit = self._select_client(file_path)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
@@ -297,14 +305,18 @@ class MTProtoUploader:
             )
             return True
         except FloodWait as fw:
-            await asyncio.sleep(fw.value + 1)
-            return await self._send_audio_async(chat_id, file_path, caption, title, performer, duration, thumb_path, progress_msg_id, tg_edit_func)
+            if _retry >= 3:
+                log.error('MTProto send_audio aborted after %d FloodWait retries', _retry)
+                return False
+            wait_sec = min(int(getattr(fw, 'value', 5)) + 1, 120)
+            await asyncio.sleep(wait_sec)
+            return await self._send_audio_async(chat_id, file_path, caption, title, performer, duration, thumb_path, progress_msg_id, tg_edit_func, _retry=_retry + 1)
         except Exception as e:
             log.error('MTProto send_audio error: %s', e)
             return False
 
 
-    async def _send_document_async(self, chat_id: int, file_path: str, caption: str, thumb_path: str, progress_msg_id: int, tg_edit_func) -> bool:
+    async def _send_document_async(self, chat_id: int, file_path: str, caption: str, thumb_path: str, progress_msg_id: int, tg_edit_func, _retry: int = 0) -> bool:
         client, exceeds_limit = self._select_client(file_path)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
@@ -353,8 +365,12 @@ class MTProtoUploader:
             )
             return True
         except FloodWait as fw:
-            await asyncio.sleep(fw.value + 1)
-            return await self._send_document_async(chat_id, file_path, caption, thumb_path, progress_msg_id, tg_edit_func)
+            if _retry >= 3:
+                log.error('MTProto send_document aborted after %d FloodWait retries', _retry)
+                return False
+            wait_sec = min(int(getattr(fw, 'value', 5)) + 1, 120)
+            await asyncio.sleep(wait_sec)
+            return await self._send_document_async(chat_id, file_path, caption, thumb_path, progress_msg_id, tg_edit_func, _retry=_retry + 1)
         except Exception as e:
             log.error('MTProto send_document error: %s', e)
             return False

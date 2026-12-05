@@ -70,7 +70,7 @@ class IntelligentQueueManager:
 
         pos = 0
         with self._heavy_lock:
-            if self._active_heavy_job is None:
+            if self._active_heavy_job is None or self._active_heavy_job == job_id:
                 self._active_heavy_job = job_id
                 return 0
 
@@ -129,7 +129,7 @@ class IntelligentQueueManager:
 
         pos = 0
         with self._playlist_lock:
-            if self._active_playlist_job is None:
+            if self._active_playlist_job is None or self._active_playlist_job == job_id:
                 self._active_playlist_job = job_id
                 return 0
 

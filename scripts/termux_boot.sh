@@ -207,7 +207,7 @@ if command -v tmux >/dev/null 2>&1; then
     fi
 
     # 6.5 Sentinel Alpha F&O Trading Engine (Autonomous 24/7 Market Scheduler)
-    SENTINEL_DIR="$BOT_BASE/PROJECT/eternal_sentinel-alpha-fno-trading"
+    SENTINEL_DIR="$BOT_BASE/eternal_sentinel-alpha-fno-trading"
     [ ! -d "$SENTINEL_DIR" ] && SENTINEL_DIR="/data/data/com.termux/files/home/PROJECT/eternal_sentinel-alpha-fno-trading"
     spawn_bot_session "sentinel" "$SENTINEL_DIR" "bash scripts/start_sentinel.sh --daemon"
 else

@@ -104,7 +104,7 @@ def gather_full_telemetry(uptime_path="/proc/uptime"):
         "crond": check_process_running("crond"),
     }
 
-    all_sessions_ok = all(sessions.values())
+    all_sessions_ok = all(sessions.get(s, False) for s in ("bot", "feed-bot", "heartcast"))
 
     return {
         "timestamp": time.time(),

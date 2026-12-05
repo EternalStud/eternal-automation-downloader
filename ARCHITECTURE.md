@@ -69,28 +69,29 @@ flowchart TD
 
 ### 1. Modular Codebase Architecture
 The codebase is structured into isolated, purpose-built micro-modules:
-- `config.py`: Environment validation, paths, locks, thread pools (expanded to 8 workers), and global `cookies.txt` discovery.
-- `telegram_api.py`: Low-level Telegram HTTP API wrappers with `requests.Session`, exponential backoff for 429 rate limits, and safe `escape_html` utility (HTML parse mode).
-- `users.py`: Atomic database persistence (`users.json.tmp` -> `users.json`), caching, referrals, expiry reminders, subscription management, and complete Admin Ban management (`ban_user`, `unban_user`, `is_user_banned`, `get_banned_users`).
-- `downloader.py`: Multi-platform adaptive streaming, SSRF protection, URL safety validators, direct album scrapers (Threads HD, Facebook 50+ albums with cluster isolation), JS challenge solver integration (`QuickJS-ng` + `ejs:github`), video preview thumbnail extractor (`ffmpeg`), native H.264/AAC codec synthesis with `-movflags +faststart`, 1:1 stream size calculation, long text chunking (`split_telegram_text`), and flat playlist extraction (`extract_playlist_entries`).
-- `mtproto_uploader.py`: High-speed Pyrogram MTProto engine supporting up to 2GB (Bot Token) and 4GB (Telegram Premium) transfers with persistent on-disk sessions, passing video dimensions, durations, and thumbnails.
+- `config.py`: Environment loading, shared constants, `RLock` thread locks, thread pools, and global `cookies.txt` discovery.
+- `telegram_api.py`: Low-level Telegram HTTP API wrappers (`TG_SESSION` + non-amplifying `TG_POLL_SESSION`), token redaction (`sanitize_error`), `get_bot_username()`, and safe `escape_html` utility.
+- `users.py`: Thread-safe `RLock` + `deepcopy` atomic database persistence (`users.json.tmp` -> `users.json`), atomic trial quota reservation (`reserve_trial_slot` / `release_trial_slot`), referrals, expiry reminders, and Admin Ban management.
+- `downloader.py`: Multi-platform adaptive extraction, redirect-safe SSRF `SafeSession` + pooled cookie caching, YouTube cookie-less-first multi-client cascade + portrait 1080p Shorts + Community posts, direct scrapers (Threads carousels/HD MP4, Pinterest `__PWS_DATA__` multi-slide/GIF/MP4, Facebook balanced-bracket albums + text posts, Instagram muxed carousels, X/Twitter short-circuit + media-only tweets, Reddit `.json`, Direct HTTP media), and flat playlist extraction.
+- `delivery.py`: Unified Telegram delivery module handling `<49 MB` HTTP Bot API uploads, `>=49 MB` Pyrogram MTProto transfers, `sendMediaGroup` batching with video metadata/thumbnails, and true audio MIME matching.
+- `mtproto_uploader.py`: High-speed Pyrogram MTProto engine supporting up to 2GB (Bot Token) and 4GB (Telegram Premium) transfers with bounded `FloodWait` retries and `in_memory=True` Termux compatibility.
 - `queue_manager.py`: Intelligent Multi-Tier Load Balancer & Health Guard (Fast Lane, Heavy Lane, Playlist Lane, dynamic thermal cooldowns based on `termux-battery-status`, and disk space watchdog).
-- `cookie_refresher.py`: Autonomous multi-platform guest handshakes (Facebook `datr/sb`, Instagram `csrftoken/mid`, YouTube, Twitter), 24h session health prober, and Telegram alert dispatcher.
+- `cookie_refresher.py`: Autonomous multi-platform guest handshakes (preserving authenticated YouTube/Google sessions), 24h session health prober, and Telegram alert dispatcher.
 - `health.py`: Hardware telemetry alerts (Battery, Disk, RAM, CPU temperature).
-- `handlers.py`: Message dispatching, command routing, payment approvals, interactive quality & cancellation buttons (`stop_<job_id>`), two-stage anti-spam flood protection, Admin ban commands, and pipelined playlist execution.
-- `main.py`: Long-poll event loop, signal handling (`SIGINT`, `SIGTERM`), and automated periodic sweeps (cleanup, hardware health, expiry reminders, database backup, visitor handshakes, and cookie health alerts).
+- `handlers.py`: Long-polling message dispatcher, channel moderation (`should_delete_channel_post`), command routing, payment approvals, ownership-checked interactive callbacks (`dl:`, `pl:`, `stop_`), two-stage anti-spam flood protection, Admin ban commands, and pipelined playlist execution.
+- `main.py`: Non-blocking long-poll event loop, signal handling (`SIGINT`, `SIGTERM`), and background daemon periodic sweeps (cleanup, hardware health, expiry reminders, database backup, visitor handshakes, and cookie health alerts).
 
 ---
 
 ### 2. 100% Native In-App Telegram Streaming Architecture
 To prevent the "Open in external player" prompt on Telegram mobile clients and guarantee instant streaming without buffering:
-1. **Target Codec Synthesis (H.264 Full HD ≤1080p + AAC)**:
-   Prioritizes native H.264 (`avc1`) video (capped at Full HD 1080p) and AAC (`mp4a`) audio in format selectors:
+1. **Target Codec Synthesis (H.264 Full HD ≤1080p Landscape or 1080x1920 Portrait + AAC)**:
+   Prioritizes native H.264 (`avc1`) video (supporting both 1080p landscape `1920x1080` and 1080p vertical Shorts `1080x1920`) and AAC (`mp4a`) audio in format selectors:
    ```python
-   "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=1080]+ba/bv*[vcodec^=avc][height<=1080]+ba/bestvideo[height<=1080]+bestaudio/best"
+   "bv*[vcodec^=avc1][height<=1920][width<=1920]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=1920][width<=1920]+ba/bv*[vcodec^=avc][height<=1920][width<=1920]+ba/bestvideo[height<=1920][width<=1920]+bestaudio/best"
    ```
-   - **No Codec Downgrades**: Excluded `prefer_free_formats: True` so yt-dlp doesn't deprioritize H.264 in favor of VP9/WebM, which previously caused muxing failures and unexpected fallbacks to low-resolution streams.
-   - **Resolution Lock**: Capped at `height<=1080` (Full HD) to prevent 4K/2160p stream bloat that stutters or fails native playback on mobile Telegram clients.
+   - **Cookie-less-First YouTube Strategy**: Public YouTube & Shorts URLs attempt cookie-less default extraction first, then `android_vr/ios/web` multi-client fallback, using `cookies.txt` only when age-gate/sign-in fallback is required—preventing stale cookies from triggering `The page needs to be reloaded` JS player challenges.
+   - **No Codec Downgrades**: Excluded `prefer_free_formats: True` so yt-dlp doesn't deprioritize H.264 in favor of VP9/WebM, while keeping 4K/2160p excluded.
 2. **1:1 Probe & Downloader Stream Alignment**:
    `probe_media_info()` strictly estimates sizes using H.264 (`avc1`) ≤1080p and AAC (`mp4a`) audio metadata, ensuring the format card button estimate (e.g. `~93 MB`) matches the downloaded file 1:1.
 3. **FastStart Moov Atom Relocation**:
@@ -145,8 +146,8 @@ Instead of bulk-downloading all 15–30 videos onto the phone storage at once (w
 - **Admin User Ban Management**:
   - `/ban <user_id> [reason]`, `/unban <user_id>`, `/banned`.
   - Inline 1-tap `[ 🚫 Ban User ]` button in support tickets.
-- **SSRF & Address Validation**: Resolves hostnames and rejects private/loopback/reserved IPv4/IPv6 networks.
-- **Path Traversal & Clean Cancellation**: `stop_` callback validates job IDs with regex (`^[a-zA-Z0-9_-]+$`), terminates in-flight extraction, and purges transient job directories without firing generic error messages.
+- **SSRF & Redirect-Hop Validation**: Resolves hostnames in `is_safe_url()` and enforces per-hop redirect validation inside `SafeSession.resolve_redirects()` to reject private/loopback/reserved IPv4/IPv6 networks at every redirect step.
+- **Callback Ownership & Path Traversal Guards**: `dl:`, `pl:`, and `stop_` callbacks validate requester/owner identity, job IDs enforce strict regex (`^[a-zA-Z0-9_-]+$`), and `BOT_TOKEN` is redacted via `sanitize_error()` from all error logs.
 
 
 ---

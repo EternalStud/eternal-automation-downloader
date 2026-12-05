@@ -202,7 +202,7 @@ def check_hardware_health_and_alert():
                 send_msg(
                     OWNER_ID,
                     f"🚨 <b>CRITICAL SERVER ALERT: Low Battery ({bat_pct}%)</b> 🚨\n\n"
-                    f"Your Samsung M31 phone server battery is at <b>*{bat_pct}%*</b> and is <b>*NOT CHARGING*</b>!\n"
+                    f"Your Samsung M31 phone server battery is at <b>{bat_pct}%</b> and is <b>NOT CHARGING</b>!\n"
                     f"🔌 Please connect the charger immediately to prevent bot shutdown.\n\n"
                     f"📊 Server Status: {metrics.get('uptime_str')} Uptime",
                     parse_mode="HTML"
@@ -218,7 +218,7 @@ def check_hardware_health_and_alert():
                 send_msg(
                     OWNER_ID,
                     f"🚨 <b>CRITICAL SERVER ALERT: Low Storage Space</b> 🚨\n\n"
-                    f"Available Disk Space is critically low: <b>*{disk_free} GB Free*</b> ({metrics.get('disk_free_pct')}%).\n"
+                    f"Available Disk Space is critically low: <b>{disk_free} GB Free</b> ({metrics.get('disk_free_pct')}%).\n"
                     f"🧹 Cleaned temporary downloads folder automatically.\n\n"
                     f"💾 Total Disk: {metrics.get('disk_total_gb')} GB",
                     parse_mode="HTML"
@@ -233,7 +233,7 @@ def check_hardware_health_and_alert():
                 send_msg(
                     OWNER_ID,
                     f"⚠️ <b>SERVER ALERT: High Memory Usage ({ram_pct}%)</b> ⚠️\n\n"
-                    f"RAM Usage is at <b>*{ram_pct}%*</b> ({metrics.get('ram_used_mb')} MB / {metrics.get('ram_total_mb')} MB).\n"
+                    f"RAM Usage is at <b>{ram_pct}%</b> ({metrics.get('ram_used_mb')} MB / {metrics.get('ram_total_mb')} MB).\n"
                     f"⚡ Bot will continue operating with thread pool recycling.",
                     parse_mode="HTML"
                 )
@@ -247,7 +247,7 @@ def check_hardware_health_and_alert():
                 send_msg(
                     OWNER_ID,
                     f"🌡️ <b>CRITICAL SERVER ALERT: High Phone Temperature ({bat_temp}°C)</b> 🌡️\n\n"
-                    f"Your Samsung M31 server temperature is at <b>*{bat_temp}°C*</b>!\n"
+                    f"Your Samsung M31 server temperature is at <b>{bat_temp}°C</b>!\n"
                     f"❄️ Move phone to a cooler spot or remove phone case to protect battery lifespan.",
                     parse_mode="HTML"
                 )

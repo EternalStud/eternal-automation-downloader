@@ -179,6 +179,17 @@ def main():
             last_reminder_time = time.time()
             last_backup_time = time.time()
             last_health_check_time = time.time()
+            # Delay initial background cookie tasks by 30s so polling starts immediately on boot
+            main._last_cookie_refresh = time.time() - 43170
+            main._last_cookie_health_check = time.time() - 86340
+
+            def _run_bg(name, fn):
+                def _runner():
+                    try:
+                        fn()
+                    except Exception as bg_err:
+                        print(f"⚠️ Background task {name} warning: {bg_err}")
+                threading.Thread(target=_runner, daemon=True, name=f"Bg_{name}").start()
 
             while RUNNING:
                 try:
@@ -194,37 +205,35 @@ def main():
                         cleanup_old_downloads(max_age_seconds=900)
                         last_cleanup_time = now
 
-                    # 2. Periodic hardware health & alert check: every 5 minutes
+                    # 2. Periodic hardware health & alert check: every 5 minutes (non-blocking)
                     if now - last_health_check_time >= 300:
-                        check_hardware_health_and_alert()
+                        _run_bg("health", check_hardware_health_and_alert)
                         last_health_check_time = now
 
-                    # 3. Periodic expiry reminder sweep: check once per hour
+                    # 3. Periodic expiry reminder sweep: check once per hour (non-blocking)
                     if now - last_reminder_time >= 3600:
-                        check_and_send_expiry_reminders()
+                        _run_bg("reminders", check_and_send_expiry_reminders)
                         last_reminder_time = now
 
-                    # 4. Periodic automated database backup to Owner: every 24 hours
+                    # 4. Periodic automated database backup to Owner: every 24 hours (non-blocking)
                     if now - last_backup_time >= 86400:
-                        send_backup_to_owner()
+                        _run_bg("backup", send_backup_to_owner)
                         last_backup_time = now
 
-                    # 5. Periodic autonomous token refresh: every 12 hours
+                    # 5. Periodic autonomous token refresh: every 12 hours (non-blocking)
                     if now - getattr(main, "_last_cookie_refresh", 0) >= 43200:
-                        try:
+                        def _refresh_task():
                             from cookie_refresher import refresh_visitor_tokens
                             refresh_visitor_tokens()
-                        except Exception:
-                            pass
+                        _run_bg("cookie_refresh", _refresh_task)
                         main._last_cookie_refresh = now
 
-                    # 6. Periodic platform cookie health check & alert: every 24 hours
+                    # 6. Periodic platform cookie health check & alert: every 24 hours (non-blocking)
                     if now - getattr(main, "_last_cookie_health_check", 0) >= 86400:
-                        try:
+                        def _cookie_health_task():
                             from cookie_refresher import check_cookies_health_and_alert
                             check_cookies_health_and_alert()
-                        except Exception:
-                            pass
+                        _run_bg("cookie_health", _cookie_health_task)
                         main._last_cookie_health_check = now
 
                 except Exception as e:

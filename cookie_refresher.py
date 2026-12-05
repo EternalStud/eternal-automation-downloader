@@ -107,20 +107,26 @@ def refresh_visitor_tokens(file_path=COOKIES_FILE):
         print(f"⚠️ Instagram guest handshake warning: {e}")
 
     # 3. Autonomous YouTube Guest Handshake
-    try:
-        s_yt = requests.Session()
-        s_yt.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-        })
-        s_yt.get("https://www.youtube.com", timeout=8)
-        for cookie in s_yt.cookies:
-            dom = cookie.domain if str(cookie.domain).startswith(".") else f".{cookie.domain}"
-            key = (dom.lower(), cookie.name)
-            if key not in cookie_map or cookie.name in ("VISITOR_INFO1_LIVE", "YSC", "GPS"):
-                cookie_map[key] = [dom, "TRUE", "/", "TRUE" if cookie.secure else "FALSE", now_exp, cookie.name, cookie.value]
-                harvested_count += 1
-    except Exception as e:
-        print(f"⚠️ YouTube guest handshake warning: {e}")
+    # Do not overwrite visitor tokens if authenticated YouTube/Google session cookies exist.
+    has_yt_auth = any(
+        ("youtube" in dom or "google" in dom) and name in ("SID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO")
+        for dom, name in cookie_map.keys()
+    )
+    if not has_yt_auth:
+        try:
+            s_yt = requests.Session()
+            s_yt.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            })
+            s_yt.get("https://www.youtube.com", timeout=8)
+            for cookie in s_yt.cookies:
+                dom = cookie.domain if str(cookie.domain).startswith(".") else f".{cookie.domain}"
+                key = (dom.lower(), cookie.name)
+                if key not in cookie_map or cookie.name in ("VISITOR_INFO1_LIVE", "YSC", "GPS"):
+                    cookie_map[key] = [dom, "TRUE", "/", "TRUE" if cookie.secure else "FALSE", now_exp, cookie.name, cookie.value]
+                    harvested_count += 1
+        except Exception as e:
+            print(f"⚠️ YouTube guest handshake warning: {e}")
 
     # 4. Autonomous Twitter / X Guest Handshake
     try:
@@ -210,7 +216,23 @@ def check_platform_cookies_health(file_path=COOKIES_FILE):
     except Exception as e:
         print(f"⚠️ Error parsing cookies: {e}")
 
-    health["youtube"]["cookies_count"] = yt_count
+    yt_has_auth = False
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) >= 7 and ("youtube" in parts[0].lower() or "google" in parts[0].lower()):
+                    if parts[5] in ("SID", "__Secure-1PSID", "LOGIN_INFO"):
+                        yt_has_auth = True
+                        break
+    except Exception:
+        pass
+
+    health["youtube"] = {
+        "status": "active" if yt_has_auth else "ok",
+        "message": "Cookie-less Primary + Auth Fallback Active" if yt_has_auth else "Cookie-less Multi-Client Engine Active",
+        "cookies_count": yt_count
+    }
     health["twitter"]["cookies_count"] = tw_count
     health["facebook"]["cookies_count"] = len(fb_cookies)
     health["instagram"]["cookies_count"] = len(ig_cookies)
@@ -278,11 +300,12 @@ def check_cookies_health_and_alert(force=False):
         fb_icon = "✅" if fb_stat["status"] == "active" else "⚠️"
         ig_icon = "✅" if ig_stat["status"] == "active" else "⚠️"
 
+        yt_stat = health["youtube"]
         alert_msg = (
             "🍪 <b>Platform Cookies Health Diagnostics</b>\n\n"
             f"• 🔵 <b>Facebook:</b> {fb_icon} <code>{fb_stat['message']}</code> ({fb_stat['cookies_count']} cookies)\n"
             f"• 📸 <b>Instagram:</b> {ig_icon} <code>{ig_stat['message']}</code> ({ig_stat['cookies_count']} cookies)\n"
-            f"• 🔴 <b>YouTube:</b> ✅ <code>Visitor Tokens Active</code>\n"
+            f"• 🔴 <b>YouTube:</b> ✅ <code>{yt_stat['message']}</code>\n"
             f"• 🐦 <b>X / Twitter:</b> ✅ <code>Guest Engine Active</code>\n\n"
         )
         if health.get("has_issues"):

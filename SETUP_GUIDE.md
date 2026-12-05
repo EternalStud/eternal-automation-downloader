@@ -196,13 +196,13 @@ To make your phone server reboot weekly and auto-recover all 3 bots without huma
 3. Enable **Restart on schedule** ➔ Select **Sunday at 3:00 AM**.
 
 ### 2. Pre-Reboot Cron Maintenance:
-The bot suite automatically registers a cron job running at **02:55 AM** (5 minutes before reboot) via [`scripts/setup_cron.sh`](file:///Volumes/Eternal%20T7/PROJECT/eternal-automation-bot/scripts/setup_cron.sh):
+The bot suite automatically registers a cron job running at **02:55 AM** (5 minutes before reboot) via [`scripts/setup_cron.sh`](scripts/setup_cron.sh):
 - Broadcasts clean shutdown signals to all 3 bots (`bot`, `feed-bot`, `heartcast`).
 - Validates database integrity and flushes all state.
 - Purges temporary downloads and clears lock files.
 
 ### 3. Termux:Boot Auto-Startup Suite:
-- Place [`scripts/termux_boot.sh`](file:///Volumes/Eternal%20T7/PROJECT/eternal-automation-bot/scripts/termux_boot.sh) in `~/.termux/boot/01-phone-server-boot.sh`.
+- Place [`scripts/termux_boot.sh`](scripts/termux_boot.sh) in `~/.termux/boot/01-phone-server-boot.sh`.
 - Install the **Termux:Boot** companion app from F-Droid.
 - On phone boot, the script will:
   1. Acquire `termux-wake-lock`.

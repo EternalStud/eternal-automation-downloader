@@ -5,7 +5,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from config import BOT_TOKEN, ADMIN_HANDLE, OWNER_ID
+from config import BOT_TOKEN, ADMIN_HANDLE, OWNER_ID, BOT_USERNAME
 import config
 
 
@@ -24,7 +24,14 @@ _adapter = HTTPAdapter(max_retries=_retries, pool_connections=20, pool_maxsize=2
 TG_SESSION.mount("https://", _adapter)
 TG_SESSION.mount("http://", _adapter)
 
+# Dedicated long-polling session without retry amplification on GET timeouts
+TG_POLL_SESSION = requests.Session()
+_poll_adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+TG_POLL_SESSION.mount("https://", _poll_adapter)
+TG_POLL_SESSION.mount("http://", _poll_adapter)
+
 REMOVE_KEYBOARD = json.dumps({"remove_keyboard": True})
+_CACHED_BOT_USERNAME = None
 
 def escape_html(text):
     """Safely escapes HTML characters to prevent Telegram formatting breakages."""
@@ -34,9 +41,40 @@ def escape_html(text):
 
 def _sanitize_err(err_obj):
     s = str(err_obj)
-    if BOT_TOKEN:
-        s = s.replace(BOT_TOKEN, "[REDACTED_TOKEN]")
+    cur_token = getattr(config, "BOT_TOKEN", BOT_TOKEN)
+    for tok in (cur_token, BOT_TOKEN):
+        if tok:
+            s = s.replace(tok, "[REDACTED_TOKEN]")
+    s = re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{15,}", "bot[REDACTED_TOKEN]", s)
     return s
+
+def sanitize_error(err_obj):
+    """Public helper to scrub bot tokens from exception strings before logging."""
+    return _sanitize_err(err_obj)
+
+def get_polling_session():
+    """Returns the dedicated Telegram long-polling session (without GET timeout amplification)."""
+    return TG_POLL_SESSION
+
+def get_bot_username():
+    """Resolves and caches the bot username via BOT_USERNAME env or getMe API."""
+    global _CACHED_BOT_USERNAME
+    if _CACHED_BOT_USERNAME:
+        return _CACHED_BOT_USERNAME
+    env_name = getattr(config, "BOT_USERNAME", BOT_USERNAME).lstrip("@").strip()
+    if env_name:
+        _CACHED_BOT_USERNAME = env_name
+        return _CACHED_BOT_USERNAME
+    try:
+        resp = tg("getMe", timeout=5)
+        if resp.ok:
+            uname = resp.json().get("result", {}).get("username")
+            if uname:
+                _CACHED_BOT_USERNAME = uname
+                return _CACHED_BOT_USERNAME
+    except Exception:
+        pass
+    return "EternalAutomationBot"
 
 def _get_stream_positions(files):
     """Finds all seekable streams in files dictionary or iterable and records initial positions."""
