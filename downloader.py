@@ -191,6 +191,11 @@ class DownloadCancelledException(Exception):
     """Raised when an active download job is cancelled by the user."""
     pass
 
+
+class FileSizeLimitExceeded(Exception):
+    """Raised before/at start of download when remote media exceeds the user's byte quota."""
+    pass
+
 _CANCELLED_JOBS = {}
 _CANCELLED_LOCK = threading.Lock()
 
@@ -2398,7 +2403,7 @@ def _cookie_mode_cascade(url: str):
 _youtube_cookie_mode_cascade = _cookie_mode_cascade
 
 
-def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_id=None, use_cookies=True, extractor_args=None, audio_extract_mp3=False):
+def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_id=None, use_cookies=True, extractor_args=None, audio_extract_mp3=False, max_bytes=None):
     target_dir = job_dir or DOWNLOADS_DIR
     opts = {
         "quiet": True,
@@ -2436,7 +2441,7 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
     if use_cookies and os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
         opts["cookiefile"] = COOKIES_FILE
 
-    if progress_cb:
+    if progress_cb or max_bytes:
         last_edit = [0]
         def ydl_hook(d):
             if job_id and is_job_cancelled(job_id):
@@ -2444,9 +2449,16 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
             status = d.get("status")
             if status == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                if max_bytes and total and total > max_bytes:
+                    mb_tot = total // (1024 * 1024)
+                    mb_max = max_bytes // (1024 * 1024)
+                    raise FileSizeLimitExceeded(f"This file (~{mb_tot} MB) exceeds your {mb_max} MB download limit.")
                 downloaded = d.get("downloaded_bytes") or 0
+                if max_bytes and downloaded > max_bytes:
+                    mb_max = max_bytes // (1024 * 1024)
+                    raise FileSizeLimitExceeded(f"This file exceeds your {mb_max} MB download limit.")
                 now = time.time()
-                if total > 0 and now - last_edit[0] > 2.5:
+                if progress_cb and total > 0 and now - last_edit[0] > 2.5:
                     last_edit[0] = now
                     pct = int((downloaded / total) * 100)
                     mb_dl = downloaded / (1024 * 1024)
@@ -2455,7 +2467,7 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
                     mb_spd = speed / (1024 * 1024) if speed else 0
                     bar = '█' * (pct // 10) + '░' * (10 - (pct // 10))
                     progress_cb(f"📥 <b>Downloading from Source:</b>\n<code>[{bar}]</code> <b>{pct}%</b> ({mb_dl:.1f} / {mb_tot:.1f} MB • {mb_spd:.1f} MB/s)")
-            elif status == "finished":
+            elif status == "finished" and progress_cb:
                 now = time.time()
                 if now - last_edit[0] > 1.5:
                     last_edit[0] = now
@@ -2463,6 +2475,21 @@ def build_ydl_opts(fmt, job_dir=None, is_playlist=False, progress_cb=None, job_i
 
         opts["progress_hooks"] = [ydl_hook]
     return opts
+
+
+def _estimate_info_bytes(info):
+    """Estimates total download size in bytes from an un-downloaded yt-dlp info_dict."""
+    if not isinstance(info, dict) or info.get("_type") == "playlist":
+        return 0
+    direct = info.get("filesize") or info.get("filesize_approx") or 0
+    if direct:
+        return int(direct)
+    req_fmts = info.get("requested_formats") or info.get("requested_downloads") or []
+    if req_fmts:
+        total = sum(int(f.get("filesize") or f.get("filesize_approx") or 0) for f in req_fmts if isinstance(f, dict))
+        if total:
+            return total
+    return 0
 
 
 def find_file(ydl, info):
@@ -2864,7 +2891,7 @@ def extract_direct_media(url, dest_dir=None, max_bytes=None):
                 return None
             clen = int(r.headers.get("content-length") or 0)
             if clen and clen > limit:
-                return None
+                raise FileSizeLimitExceeded(f"This file ({clen // (1024 * 1024)} MB) exceeds your {limit // (1024 * 1024)} MB download limit.")
 
             os.makedirs(target_dir, exist_ok=True)
             ext = ".bin"
@@ -2890,13 +2917,15 @@ def extract_direct_media(url, dest_dir=None, max_bytes=None):
                     if chunk:
                         downloaded += len(chunk)
                         if downloaded > limit:
-                            raise ValueError("Direct media exceeds user quota")
+                            raise FileSizeLimitExceeded(f"This file exceeds your {limit // (1024 * 1024)} MB download limit.")
                         f.write(chunk)
             if downloaded < 500:
                 os.remove(out_path)
                 return None
             fname_title = os.path.splitext(os.path.basename(urllib.parse.urlparse(url).path))[0] or "Media"
             return [(out_path, fname_title[:80], ext in (".mp3", ".m4a"))]
+    except FileSizeLimitExceeded:
+        raise
     except Exception as e:
         print(f"⚠️ Direct media fallback error: {e}")
         return None
@@ -3050,11 +3079,17 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
                     use_cookies=use_cookies,
                     extractor_args=ext_args,
                     audio_extract_mp3=bool(force_audio or mode == "audio"),
+                    max_bytes=quota_limit,
                 )
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
                     if info and info.get("is_live"):
                         raise Exception("Active live streams cannot be downloaded while broadcasting.")
+                    est_bytes = _estimate_info_bytes(info)
+                    if quota_limit and est_bytes and est_bytes > quota_limit:
+                        raise FileSizeLimitExceeded(
+                            f"This file (~{est_bytes // (1024 * 1024)} MB) exceeds your {quota_limit // (1024 * 1024)} MB download limit."
+                        )
 
                     # Single-pass download using already extracted info_dict (avoids double yt-dlp scrape)
                     info = ydl.process_ie_result(info, download=True) if info else ydl.extract_info(url, download=True)
@@ -3101,7 +3136,7 @@ def download_media(url, progress_cb, force_audio=False, job_dir=None, max_bytes=
                         progress_cb("⚠️ File exceeded size limit, adapting format...")
                         continue
 
-            except DownloadCancelledException:
+            except (DownloadCancelledException, FileSizeLimitExceeded):
                 raise
             except Exception as e:
                 if (job_id and is_job_cancelled(job_id)) or "cancelled" in str(e).lower():

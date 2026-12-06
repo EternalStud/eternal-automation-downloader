@@ -413,6 +413,33 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(uploader._resolve_target_peer(uploader._user_client, 999999999), "EternalAutomationBot")
             self.assertEqual(uploader._resolve_target_peer(uploader._bot_client, 999999999), 999999999)
 
+    def test_oversized_file_aborts_before_download_starts(self):
+        process_called = []
+
+        class FakeOversizedYDL:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def extract_info(self, url, download=False):
+                return {"id": "big", "title": "Huge Movie", "filesize": 2665 * 1024 * 1024}
+            def process_ie_result(self, info, download=True):
+                process_called.append(True)
+                return info
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch("downloader.yt_dlp.YoutubeDL", FakeOversizedYDL):
+            with self.assertRaises(downloader.FileSizeLimitExceeded):
+                downloader.download_media(
+                    "https://example.com/big_movie.mkv",
+                    lambda *a: None,
+                    job_dir=td,
+                    max_bytes=2000 * 1024 * 1024,
+                )
+        self.assertEqual(process_called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

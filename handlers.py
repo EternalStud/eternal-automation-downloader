@@ -33,7 +33,8 @@ from downloader import (
     clean_media_title, format_caption, format_clean_audio_filename,
     format_clean_video_filename, generate_video_thumbnail, get_video_metadata,
     get_js_runtime_config, probe_media_info, probe_playlist_info, extract_playlist_entries,
-    mark_job_cancelled, is_job_cancelled, clear_job_cancelled, DownloadCancelledException
+    mark_job_cancelled, is_job_cancelled, clear_job_cancelled, DownloadCancelledException,
+    FileSizeLimitExceeded
 )
 
 
@@ -369,6 +370,16 @@ def process_media_job(url, chat_id, user_id=None, force_audio=False, quality_cho
 
     except DownloadCancelledException:
         print(f"🛑 [Chat {chat_id}] Job {job_id} cancelled by user.")
+    except FileSizeLimitExceeded as fse:
+        delete_msg(chat_id, progress_msg_id)
+        print(f"⛔ [Chat {chat_id}] Blocked oversized download before transfer: {fse}")
+        send_msg(
+            chat_id,
+            f"⚠️ <b>File Too Large to Download</b>\n\n"
+            f"{escape_html(str(fse))}\n\n"
+            f"💡 Please choose a lighter quality (<b>⚖️ Balanced</b> / <b>🎵 MP3 Audio</b>), upgrade with <code>/renew</code>, or contact {ADMIN_HANDLE}.",
+            parse_mode="HTML"
+        )
     except Exception as e:
         if is_job_cancelled(job_id) or "cancelled" in str(e).lower():
             print(f"🛑 [Chat {chat_id}] Job {job_id} cancelled cleanly: {e}")
@@ -680,17 +691,31 @@ def dispatch_media_request(target_url, chat_id, user_id, force_audio=False, rese
                 if reserved_trial and user_id:
                     release_trial_slot(user_id)
                 dur_info = f"\n⏱️ <b>Duration:</b> <code>{probe['duration_str']}</code>" if probe.get("duration_str") else ""
-                msg_text = (
-                    f"🎬 <b>Large Media Detected (~{probe['best_mb']} MB)</b>\n"
-                    f"📌 <b>Title:</b> <i>{escape_html(probe['title'])}</i>{dur_info}\n\n"
-                    f"👇 <b>Select your preferred download format:</b>"
-                )
-                buttons = [
-                    [{"text": f"🎬 Highest Quality (Full HD • ~{probe['best_mb']} MB)", "callback_data": f"dl:best:{req_id}"}],
-                    [{"text": "⚖️ Balanced Quality (Fast • < 50 MB)", "callback_data": f"dl:balanced:{req_id}"}],
-                    [{"text": "🎵 MP3 Audio Only (~8 MB)", "callback_data": f"dl:audio:{req_id}"}],
-                    [{"text": "❌ Cancel", "callback_data": f"dl:cancel:{req_id}"}]
-                ]
+                is_owner = bool(OWNER_ID and str(user_id) == str(OWNER_ID))
+                if not is_owner and probe.get("best_mb", 0) > 2000:
+                    msg_text = (
+                        f"⚠️ <b>File Exceeds 2 GB Limit (~{probe['best_mb']} MB)</b>\n"
+                        f"📌 <b>Title:</b> <i>{escape_html(probe['title'])}</i>{dur_info}\n\n"
+                        f"Files larger than <b>2 GB</b> cannot be downloaded on standard plans.\n\n"
+                        f"👇 <b>You can still download a lighter version:</b>"
+                    )
+                    buttons = [
+                        [{"text": "⚖️ Balanced Quality (Fast • < 50 MB)", "callback_data": f"dl:balanced:{req_id}"}],
+                        [{"text": "🎵 MP3 Audio Only (~8 MB)", "callback_data": f"dl:audio:{req_id}"}],
+                        [{"text": "❌ Cancel", "callback_data": f"dl:cancel:{req_id}"}]
+                    ]
+                else:
+                    msg_text = (
+                        f"🎬 <b>Large Media Detected (~{probe['best_mb']} MB)</b>\n"
+                        f"📌 <b>Title:</b> <i>{escape_html(probe['title'])}</i>{dur_info}\n\n"
+                        f"👇 <b>Select your preferred download format:</b>"
+                    )
+                    buttons = [
+                        [{"text": f"🎬 Highest Quality (Full HD • ~{probe['best_mb']} MB)", "callback_data": f"dl:best:{req_id}"}],
+                        [{"text": "⚖️ Balanced Quality (Fast • < 50 MB)", "callback_data": f"dl:balanced:{req_id}"}],
+                        [{"text": "🎵 MP3 Audio Only (~8 MB)", "callback_data": f"dl:audio:{req_id}"}],
+                        [{"text": "❌ Cancel", "callback_data": f"dl:cancel:{req_id}"}]
+                    ]
                 kb = json.dumps({"inline_keyboard": buttons})
                 if progress_msg_id:
                     edit_msg(chat_id, progress_msg_id, msg_text, reply_markup=kb, parse_mode="HTML")
