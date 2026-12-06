@@ -378,6 +378,35 @@ class TestAuditFixes(unittest.TestCase):
             if os.path.exists(cpath):
                 os.remove(cpath)
 
+    def test_gt_2gb_mtproto_client_restricted_to_owner_only(self):
+        uploader = mtproto_uploader.MTProtoUploader()
+        uploader._bot_client = MagicMock(is_connected=True)
+        uploader._user_client = MagicMock(is_connected=True)
+        uploader._is_premium = True
+
+        with patch.object(mtproto_uploader, "OWNER_ID", "999999999"), \
+             patch("os.path.exists", return_value=True), \
+             patch("os.path.getsize", return_value=2665 * 1024 * 1024):
+            # Non-owner blocked from >2GB even when Premium user client is active
+            c_other, over_other = uploader._select_client("big.mp4", chat_id=999999)
+            self.assertIsNone(c_other)
+            self.assertTrue(over_other)
+
+            # Owner allowed via Premium user client
+            c_owner, over_owner = uploader._select_client("big.mp4", chat_id=999999999)
+            self.assertIs(c_owner, uploader._user_client)
+            self.assertFalse(over_owner)
+
+        # For <=2GB when bot client is down, non-owner must NEVER fall back to owner's user_client
+        uploader._bot_client = None
+        with patch.object(mtproto_uploader, "OWNER_ID", "999999999"), \
+             patch("os.path.exists", return_value=True), \
+             patch("os.path.getsize", return_value=100 * 1024 * 1024):
+            c_other_small, _ = uploader._select_client("med.mp4", chat_id=999999)
+            self.assertIsNone(c_other_small)
+            c_owner_small, _ = uploader._select_client("med.mp4", chat_id=999999999)
+            self.assertIs(c_owner_small, uploader._user_client)
+
 
 if __name__ == "__main__":
     unittest.main()

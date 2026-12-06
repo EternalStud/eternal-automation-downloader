@@ -126,15 +126,16 @@ class MTProtoUploader:
     def has_premium_user(self) -> bool:
         return bool(self._user_client and getattr(self._user_client, "is_connected", False) and getattr(self, "_is_premium", False))
 
-    def _select_client(self, file_path: str):
+    def _select_client(self, file_path: str, chat_id=None):
         """
         Intelligently selects the appropriate MTProto client:
-        - Files > 2GB (up to 4GB): MUST route through Telegram Premium User Client
-        - Files <= 2GB: Prefer Bot Client so delivery originates from the bot, fallback to User Client
+        - Files > 2GB (up to 4GB): MUST route through Telegram Premium User Client and ONLY for OWNER_ID
+        - Files <= 2GB: Prefer Bot Client so delivery originates from the bot; only fallback to User Client for OWNER_ID
         """
         fsize = os.path.getsize(file_path) if (file_path and os.path.exists(file_path)) else 0
         TWO_GB = 2000 * 1024 * 1024
         FOUR_GB = 4000 * 1024 * 1024
+        is_owner = bool(chat_id is not None and OWNER_ID and str(chat_id) == str(OWNER_ID))
 
         if fsize > FOUR_GB:
             mb = fsize // (1024 * 1024)
@@ -142,6 +143,10 @@ class MTProtoUploader:
             return None, True
 
         if fsize > TWO_GB:
+            if chat_id is not None and OWNER_ID and not is_owner:
+                mb = fsize // (1024 * 1024)
+                print(f"⛔ Blocked >2GB upload ({mb}MB) for non-owner chat {chat_id}.")
+                return None, True
             if not self._user_client or not getattr(self._user_client, "is_connected", False) or not getattr(self, "_is_premium", False):
                 mb = fsize // (1024 * 1024)
                 if self._user_client and getattr(self._user_client, "is_connected", False) and not getattr(self, "_is_premium", False):
@@ -151,8 +156,11 @@ class MTProtoUploader:
                 return None, True
             return self._user_client, False
 
-        client = self._bot_client or self._user_client
-        return client, False
+        if self._bot_client:
+            return self._bot_client, False
+        if is_owner and self._user_client:
+            return self._user_client, False
+        return None, False
 
     def send_video_sync(self, chat_id: int, file_path: str, caption: str = '', duration: int = None, width: int = None, height: int = None, thumb_path: str = None, progress_msg_id: int = None, tg_edit_func=None) -> bool:
         if not self.is_available() or not self._loop:
@@ -182,7 +190,7 @@ class MTProtoUploader:
         return future.result(timeout=1800)
 
     async def _send_video_async(self, chat_id: int, file_path: str, caption: str, duration: int, width: int, height: int, thumb_path: str, progress_msg_id: int, tg_edit_func, _retry: int = 0) -> bool:
-        client, exceeds_limit = self._select_client(file_path)
+        client, exceeds_limit = self._select_client(file_path, chat_id=chat_id)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
                 try:
@@ -252,7 +260,7 @@ class MTProtoUploader:
             return False
 
     async def _send_audio_async(self, chat_id: int, file_path: str, caption: str, title: str, performer: str, duration: int, thumb_path: str, progress_msg_id: int = None, tg_edit_func = None, _retry: int = 0) -> bool:
-        client, exceeds_limit = self._select_client(file_path)
+        client, exceeds_limit = self._select_client(file_path, chat_id=chat_id)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
                 try:
@@ -317,7 +325,7 @@ class MTProtoUploader:
 
 
     async def _send_document_async(self, chat_id: int, file_path: str, caption: str, thumb_path: str, progress_msg_id: int, tg_edit_func, _retry: int = 0) -> bool:
-        client, exceeds_limit = self._select_client(file_path)
+        client, exceeds_limit = self._select_client(file_path, chat_id=chat_id)
         if not client:
             if exceeds_limit and tg_edit_func and progress_msg_id:
                 try:

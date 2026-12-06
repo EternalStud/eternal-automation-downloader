@@ -6,7 +6,7 @@ MTProto large transfers (>=49 MB up to 4 GB), thumbnails, and error propagation.
 
 import os
 import json
-from config import ADMIN_HANDLE
+from config import ADMIN_HANDLE, OWNER_ID
 from telegram_api import tg, send_msg, delete_msg, edit_msg
 from downloader import (
     clean_media_title,
@@ -78,16 +78,28 @@ def deliver_single_media_item(
 
     try:
         if fsize >= 49 * 1024 * 1024:
-            if fsize > 2000 * 1024 * 1024 and not mtproto_uploader.has_premium_user():
-                delete_msg(chat_id, progress_msg_id)
-                send_msg(
-                    chat_id,
-                    f"⚠️ <b>Large File Delivery Notice ({fsize // (1024 * 1024)} MB)</b>\n\n"
-                    f"Files exceeding 2 GB require a valid Telegram Premium user session (up to 4 GB).\n\n"
-                    f"💡 Please configure <code>USER_SESSION_STRING</code> or contact {ADMIN_HANDLE}.",
-                    parse_mode="HTML",
-                )
-                return 0, True
+            is_owner = bool(OWNER_ID and str(chat_id) == str(OWNER_ID))
+            if fsize > 2000 * 1024 * 1024:
+                if not is_owner:
+                    delete_msg(chat_id, progress_msg_id)
+                    send_msg(
+                        chat_id,
+                        f"⚠️ <b>Large File Delivery Notice ({fsize // (1024 * 1024)} MB)</b>\n\n"
+                        f"Files exceeding 2 GB are exclusively reserved for the Admin ({ADMIN_HANDLE}).\n\n"
+                        "💡 <b>Tip:</b> Choose <b>⚖️ Balanced Quality (&lt; 50 MB)</b> or <b>🎵 MP3 Audio</b> instead.",
+                        parse_mode="HTML",
+                    )
+                    return 0, True
+                if not mtproto_uploader.has_premium_user():
+                    delete_msg(chat_id, progress_msg_id)
+                    send_msg(
+                        chat_id,
+                        f"⚠️ <b>Large File Delivery Notice ({fsize // (1024 * 1024)} MB)</b>\n\n"
+                        f"Files exceeding 2 GB require a valid Telegram Premium user session (up to 4 GB).\n\n"
+                        f"💡 Please configure <code>USER_SESSION_STRING</code> or contact {ADMIN_HANDLE}.",
+                        parse_mode="HTML",
+                    )
+                    return 0, True
 
             if not mtproto_uploader.is_available():
                 print(f"⚠️ MTProto unavailable for large file {file_path} ({fsize // (1024 * 1024)}MB)")
