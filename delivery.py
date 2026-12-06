@@ -124,6 +124,12 @@ def deliver_single_media_item(
                     progress_msg_id=progress_msg_id,
                     tg_edit_func=edit_msg,
                 )
+                if ok and fsize > 2000 * 1024 * 1024 and not getattr(mtproto_uploader, "_bot_username", None):
+                    send_msg(
+                        chat_id,
+                        f"✅ <b>Delivered ({fsize // (1024 * 1024)} MB)</b> to your <b>Telegram Saved Messages</b>.",
+                        parse_mode="HTML",
+                    )
                 return (1 if ok else 0), False
 
             ok = mtproto_uploader.send_video_sync(
@@ -137,6 +143,12 @@ def deliver_single_media_item(
                 progress_msg_id=progress_msg_id,
                 tg_edit_func=edit_msg,
             )
+            if ok and fsize > 2000 * 1024 * 1024 and not getattr(mtproto_uploader, "_bot_username", None):
+                send_msg(
+                    chat_id,
+                    f"✅ <b>Delivered ({fsize // (1024 * 1024)} MB)</b> to your <b>Telegram Saved Messages</b>.",
+                    parse_mode="HTML",
+                )
             return (1 if ok else 0), False
 
         # Fast Standard Transfer (< 49 MB): HTTP Bot API

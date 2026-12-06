@@ -32,6 +32,7 @@ class MTProtoUploader:
         self._loop = None
         self._thread = None
         self._bot_client = None
+        self._bot_username = None
         self._user_client = None
         self._is_premium = False
         self._ready = threading.Event()
@@ -65,6 +66,11 @@ class MTProtoUploader:
                         in_memory=True,
                     )
                     await self._bot_client.start()
+                    try:
+                        bme = await self._bot_client.get_me()
+                        self._bot_username = getattr(bme, 'username', None)
+                    except Exception:
+                        self._bot_username = None
                     print('🤖 MTProto Bot Client connected successfully (up to 2GB support).')
                     break
                 except FloodWait as fw:
@@ -162,6 +168,16 @@ class MTProtoUploader:
             return self._user_client, False
         return None, False
 
+    def _resolve_target_peer(self, client, chat_id):
+        """
+        When using the Owner's Telegram Premium user client for a private DM with the bot,
+        sending to int(chat_id) delivers to Saved Messages instead of the bot chat.
+        Targeting self._bot_username delivers the >2GB file directly inside the bot chat.
+        """
+        if client is self._user_client and OWNER_ID and str(chat_id) == str(OWNER_ID) and self._bot_username:
+            return self._bot_username
+        return int(chat_id)
+
     def send_video_sync(self, chat_id: int, file_path: str, caption: str = '', duration: int = None, width: int = None, height: int = None, thumb_path: str = None, progress_msg_id: int = None, tg_edit_func=None) -> bool:
         if not self.is_available() or not self._loop:
             return False
@@ -169,7 +185,7 @@ class MTProtoUploader:
             self._send_video_async(chat_id, file_path, caption, duration, width, height, thumb_path, progress_msg_id, tg_edit_func),
             self._loop
         )
-        return future.result(timeout=1800)
+        return future.result(timeout=3600)
 
     def send_audio_sync(self, chat_id: int, file_path: str, caption: str = '', title: str = None, performer: str = None, duration: int = None, thumb_path: str = None, progress_msg_id: int = None, tg_edit_func=None) -> bool:
         if not self.is_available() or not self._loop:
@@ -178,7 +194,7 @@ class MTProtoUploader:
             self._send_audio_async(chat_id, file_path, caption, title, performer, duration, thumb_path, progress_msg_id, tg_edit_func),
             self._loop
         )
-        return future.result(timeout=1800)
+        return future.result(timeout=3600)
 
     def send_document_sync(self, chat_id: int, file_path: str, caption: str = '', thumb_path: str = None, progress_msg_id: int = None, tg_edit_func=None) -> bool:
         if not self.is_available() or not self._loop:
@@ -187,7 +203,7 @@ class MTProtoUploader:
             self._send_document_async(chat_id, file_path, caption, thumb_path, progress_msg_id, tg_edit_func),
             self._loop
         )
-        return future.result(timeout=1800)
+        return future.result(timeout=3600)
 
     async def _send_video_async(self, chat_id: int, file_path: str, caption: str, duration: int, width: int, height: int, thumb_path: str, progress_msg_id: int, tg_edit_func, _retry: int = 0) -> bool:
         client, exceeds_limit = self._select_client(file_path, chat_id=chat_id)
@@ -209,7 +225,7 @@ class MTProtoUploader:
         async def progress_cb(current, total):
             nonlocal last_edit_time
             now = time.time()
-            if tg_edit_func and progress_msg_id and now - last_edit_time > 3.0:
+            if tg_edit_func and progress_msg_id and (now - last_edit_time > 3.0 or (total and current >= total)):
                 last_edit_time = now
                 pct = int((current / total) * 100) if total else 0
                 mb_cur = current / (1024 * 1024)
@@ -223,7 +239,7 @@ class MTProtoUploader:
                     pass
 
         kwargs = {
-            "chat_id": int(chat_id),
+            "chat_id": self._resolve_target_peer(client, chat_id),
             "supports_streaming": True,
             "progress": progress_cb,
         }
@@ -279,7 +295,7 @@ class MTProtoUploader:
         async def progress_cb(current, total):
             nonlocal last_edit_time
             now = time.time()
-            if tg_edit_func and progress_msg_id and now - last_edit_time > 3.0:
+            if tg_edit_func and progress_msg_id and (now - last_edit_time > 3.0 or (total and current >= total)):
                 last_edit_time = now
                 pct = int((current / total) * 100) if total else 0
                 mb_cur = current / (1024 * 1024)
@@ -292,7 +308,7 @@ class MTProtoUploader:
                     pass
 
         kwargs = {
-            "chat_id": int(chat_id),
+            "chat_id": self._resolve_target_peer(client, chat_id),
             "progress": progress_cb,
         }
         if caption:
@@ -344,7 +360,7 @@ class MTProtoUploader:
         async def progress_cb(current, total):
             nonlocal last_edit_time
             now = time.time()
-            if tg_edit_func and progress_msg_id and now - last_edit_time > 3.0:
+            if tg_edit_func and progress_msg_id and (now - last_edit_time > 3.0 or (total and current >= total)):
                 last_edit_time = now
                 pct = int((current / total) * 100) if total else 0
                 mb_cur = current / (1024 * 1024)
@@ -358,7 +374,7 @@ class MTProtoUploader:
                     pass
 
         kwargs = {
-            "chat_id": int(chat_id),
+            "chat_id": self._resolve_target_peer(client, chat_id),
             "progress": progress_cb,
         }
         if caption:

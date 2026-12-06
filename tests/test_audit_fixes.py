@@ -407,6 +407,12 @@ class TestAuditFixes(unittest.TestCase):
             c_owner_small, _ = uploader._select_client("med.mp4", chat_id=999999999)
             self.assertIs(c_owner_small, uploader._user_client)
 
+        # User client sends to bot username (delivers inside bot chat, not Saved Messages)
+        uploader._bot_username = "EternalAutomationBot"
+        with patch.object(mtproto_uploader, "OWNER_ID", "999999999"):
+            self.assertEqual(uploader._resolve_target_peer(uploader._user_client, 999999999), "EternalAutomationBot")
+            self.assertEqual(uploader._resolve_target_peer(uploader._bot_client, 999999999), 999999999)
+
 
 if __name__ == "__main__":
     unittest.main()
